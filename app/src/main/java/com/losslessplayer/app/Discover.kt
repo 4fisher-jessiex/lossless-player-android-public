@@ -42,7 +42,8 @@ object Discover {
                 if (section.albums.isNotEmpty() || section.playlists.isNotEmpty()
                     || section.tracks.isNotEmpty()
                 ) {
-                    onSection(section)
+                    // 回调改 UI 状态,异常不能冒泡成闪退
+                    runCatching { onSection(section) }
                 }
             }
         }
