@@ -74,22 +74,35 @@ class PlayerEngine(context: Context) {
         Shared.appContext = appContext
         if (!Shared.initialized) {
             Shared.initialized = true
+            // 旧版持久化数据兼容:枚举值已不存在(valueOf 抛)/类型不符时用默认值并清键
             Shared.playMode.value = runCatching {
                 PlayMode.valueOf(prefs.getString(KEY_PLAY_MODE, PlayMode.SEQUENTIAL.name)!!)
-            }.getOrDefault(PlayMode.SEQUENTIAL)
+            }.getOrElse {
+                runCatching { prefs.edit().remove(KEY_PLAY_MODE).apply() }
+                PlayMode.SEQUENTIAL
+            }
             Shared.streamMode.value = runCatching {
                 StreamMode.valueOf(prefs.getString(KEY_STREAM_MODE, StreamMode.DOWNLOAD.name)!!)
-            }.getOrDefault(StreamMode.DOWNLOAD)
+            }.getOrElse {
+                runCatching { prefs.edit().remove(KEY_STREAM_MODE).apply() }
+                StreamMode.DOWNLOAD
+            }
             Shared.sourcePriority.value = runCatching {
                 SourcePriority.valueOf(
                     prefs.getString(KEY_SOURCE_PRIORITY, SourcePriority.SUBSONIC_FIRST.name)!!)
-            }.getOrDefault(SourcePriority.SUBSONIC_FIRST)
+            }.getOrElse {
+                runCatching { prefs.edit().remove(KEY_SOURCE_PRIORITY).apply() }
+                SourcePriority.SUBSONIC_FIRST
+            }
             for (i in 0 until EQ_BANDS) {
-                Shared.eqLevels[i] = prefs.getInt(KEY_EQ + i, 0).toShort()
+                // 旧数据类型不符(ClassCast)或损坏:该频段归零,不闪退
+                Shared.eqLevels[i] =
+                    runCatching { prefs.getInt(KEY_EQ + i, 0) }.getOrDefault(0).toShort()
             }
         }
         PlayerHolder.engineAlive = true
-        ensurePlayer()
+        // 不在启动时建 ExoPlayer/EQ:推迟到首次播放(toggle/play/next 都会 ensurePlayer),
+        // 播放器初始化在个别机型抛异常也不连累打开 App。
         startPositionLoop()
     }
 
@@ -754,8 +767,10 @@ class PlayerEngine(context: Context) {
         if (Shared.positionJob?.isActive == true) return
         Shared.positionJob = Shared.scope.launch {
             while (isActive) {
-                val player = PlayerHolder.player
-                if (player != null && Shared.current.value != null) {
+                // player 已释放/状态异常时读位置会抛,吞掉这一轮,循环不能死更不能闪退
+                runCatching {
+                    val player = PlayerHolder.player
+                    if (player != null && Shared.current.value != null) {
                     Shared.positionMs.value = player.currentPosition.coerceAtLeast(0)
                     if (player.duration > 0) Shared.durationMs.value = player.duration
                     // 纯流播时缓存段 = 已缓冲比例；边下时由下载进度驱动，不覆盖
@@ -765,6 +780,7 @@ class PlayerEngine(context: Context) {
                     ) {
                         Shared.cacheProgress.value =
                             (player.bufferedPosition.toFloat() / player.duration).coerceIn(0f, 1f)
+                    }
                     }
                 }
                 delay(250)
