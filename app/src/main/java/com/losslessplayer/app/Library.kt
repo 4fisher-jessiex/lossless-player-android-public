@@ -46,14 +46,17 @@ object Library {
         val root = musicDir(context)
         val covers = coversDir(context)
         val files = mutableListOf<File>()
-        root.walkTopDown()
-            .onEnter { dir -> dir == root || (dir.name != "Cache" && !dir.name.startsWith(".")) }
-            .forEach { file ->
-                if (file.isFile && file.extension.lowercase() in AUDIO_EXTENSIONS) {
-                    files += file
+        runCatching {
+            root.walkTopDown()
+                .onEnter { dir -> dir == root || (dir.name != "Cache" && !dir.name.startsWith(".")) }
+                .forEach { file ->
+                    if (file.isFile && file.extension.lowercase() in AUDIO_EXTENSIONS) {
+                        files += file
+                    }
                 }
-            }
-        files.map { loadTrack(it, covers) }
+        }
+        // 逐文件兜底:某个文件标签解析抛 Error(OOM 等)只丢这一首,不连累启动
+        files.mapNotNull { f -> runCatching { loadTrack(f, covers) }.getOrNull() }
             .sortedBy { it.title.lowercase() }
     }
 
@@ -120,7 +123,13 @@ object Library {
 
     private fun readIndex(context: Context): JSONObject = runCatching {
         val file = indexFile(context)
-        if (file.isFile) JSONObject(file.readText(Charsets.UTF_8)) else JSONObject()
+        val index = if (file.isFile) JSONObject(file.readText(Charsets.UTF_8)) else JSONObject()
+        // 旧版索引里有已删除音源的键(netease:/qq:/kugou:/migu:/kuwo:),清掉防后续误用
+        val validPrefixes = Source.values().map { it.name.lowercase() + ":" }
+        val stale = index.keys().asSequence()
+            .filter { k -> validPrefixes.none { k.startsWith(it) } }.toList()
+        stale.forEach { index.remove(it) }
+        index
     }.getOrDefault(JSONObject())
 
     /** 这首云端歌已下载的本地路径;没下载/文件已不在返回 null */
@@ -197,8 +206,8 @@ object Library {
             } else if (bitrateKbps > 0) {
                 quality = "${ext.uppercase()} ${bitrateKbps}k"
             }
-        } catch (e: Exception) {
-            // 标签读不了(格式怪/文件损坏)就靠文件名兜底,歌照样进库
+        } catch (e: Throwable) {
+            // 标签读不了(格式怪/文件损坏/内嵌封面过大 OOM)就靠文件名兜底,歌照样进库
         } finally {
             runCatching { retriever.release() }
         }
