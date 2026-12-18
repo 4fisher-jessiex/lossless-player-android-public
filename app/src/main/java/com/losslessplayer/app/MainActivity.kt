@@ -197,10 +197,11 @@ class AppVm(val context: Context) {
     private var debounceJob: Job? = null
 
     init {
-        Qobuz.init(context)
-        Subsonic.init(context)
-        qobuzLoggedIn = Qobuz.isLoggedIn
-        subsonicConfigured = Subsonic.isConfigured
+        // 两个音源初始化各自兜底:任一旧数据/加密存储出问题只影响该音源,不闪退
+        runCatching { Qobuz.init(context) }
+        runCatching { Subsonic.init(context) }
+        qobuzLoggedIn = runCatching { Qobuz.isLoggedIn }.getOrDefault(false)
+        subsonicConfigured = runCatching { Subsonic.isConfigured }.getOrDefault(false)
         engine.onLibraryChanged = {
             libraryTick++
             refreshLocal(quiet = true)
@@ -575,19 +576,21 @@ private fun MiniPlayer(vm: AppVm) {
     val position by vm.engine.positionMs.collectAsState()
     val duration by vm.engine.durationMs.collectAsState()
     val status by vm.engine.statusText.collectAsState()
-    val track = current ?: return
+    val track = current
     val frac = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
 
     // 切歌短暂展开;换源/找歌中保持展开;其余 4 秒闲置自动折回左下角
-    LaunchedEffect(track.id) { vm.miniExpanded = true }
-    LaunchedEffect(vm.miniExpanded, track.id, status) {
-        if (!vm.miniExpanded) return@LaunchedEffect
+    // LaunchedEffect 必须在 early return 之前,避免有歌/无歌切换时组合结构错位
+    LaunchedEffect(track?.id) { if (track != null) vm.miniExpanded = true }
+    LaunchedEffect(vm.miniExpanded, track?.id, status) {
+        if (track == null || !vm.miniExpanded) return@LaunchedEffect
         if (status.contains("正在") && (status.contains("找") || status.contains("换"))) {
             return@LaunchedEffect
         }
         delay(4_000)
         vm.miniExpanded = false
     }
+    if (track == null) return
 
     Box(
         Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
@@ -609,7 +612,7 @@ private fun MiniPlayer(vm: AppVm) {
                 ) {
                     Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(
-                            progress = { frac },
+                            progress = frac,
                             modifier = Modifier.size(40.dp),
                             color = Orange,
                             trackColor = MaterialTheme.colorScheme.surfaceVariant,
