@@ -47,14 +47,21 @@ object Qobuz {
 
     val isLoggedIn: Boolean get() = creds != null
 
-    /** 启动时调用一次:恢复手动填写的登录态 */
+    /** 启动时调用一次:恢复手动填写的登录态。旧数据损坏/类型不符一律清掉,绝不闪退。 */
     fun init(context: Context) {
-        val p = openPrefs(context.applicationContext)
-        prefs = p
-        val uid = p.getString(KEY_UID, "") ?: ""
-        val token = p.getString(KEY_TOKEN, "") ?: ""
-        manual = if (uid.isNotEmpty() && token.isNotEmpty()) Creds(uid, token) else null
-        builtInDisabled = p.getBoolean(KEY_BUILTIN_DISABLED, false)
+        runCatching {
+            val p = openPrefs(context.applicationContext)
+            prefs = p
+            val uid = runCatching { p.getString(KEY_UID, "") }.getOrNull() ?: ""
+            val token = runCatching { p.getString(KEY_TOKEN, "") }.getOrNull() ?: ""
+            manual = if (uid.isNotEmpty() && token.isNotEmpty()) Creds(uid, token) else null
+            builtInDisabled =
+                runCatching { p.getBoolean(KEY_BUILTIN_DISABLED, false) }.getOrDefault(false)
+        }.onFailure {
+            // 加密存储彻底坏了:清掉重建,退回内置账号/未登录状态
+            prefs = null; manual = null; builtInDisabled = false
+            runCatching { context.applicationContext.deleteSharedPreferences("qobuz") }
+        }
     }
 
     /** token 登录:调 /user/login 验证,成功才落盘 */
@@ -278,17 +285,30 @@ object Qobuz {
     private const val KEY_TOKEN = "token"
     private const val KEY_BUILTIN_DISABLED = "builtin_disabled"
 
-    private fun openPrefs(context: Context): SharedPreferences = try {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context, "qobuz", masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    } catch (e: Exception) {
-        context.getSharedPreferences("qobuz_plain", Context.MODE_PRIVATE)
+    private fun openPrefs(context: Context): SharedPreferences {
+        // EncryptedSharedPreferences 的解密异常发生在 getString 时,不在 create 时:
+        // 创建后立刻探读一次,旧 keyset 损坏/密钥失效在这里暴露,清掉重建一次,
+        // 还不行就退回普通存储。启动路径绝不让它抛出去。
+        fun createEncrypted(): SharedPreferences {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            val p = EncryptedSharedPreferences.create(
+                context, "qobuz", masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+            p.all // 探读:触发全部条目解密,坏数据在这里抛
+            return p
+        }
+        return runCatching { createEncrypted() }
+            .recoverCatching {
+                runCatching { context.deleteSharedPreferences("qobuz") }
+                createEncrypted()
+            }
+            .getOrElse {
+                context.getSharedPreferences("qobuz_plain", Context.MODE_PRIVATE)
+            }
     }
 
     /** 带 X-App-Id (+token) 的 GET;非 200 返回 null */
