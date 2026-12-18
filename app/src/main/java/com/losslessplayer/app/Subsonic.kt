@@ -36,17 +36,24 @@ object Subsonic {
     val baseUrl: String get() = config?.baseUrl ?: ""
     val username: String get() = config?.username ?: ""
 
-    /** 启动时调用一次:从加密存储恢复配置 */
+    /** 启动时调用一次:从加密存储恢复配置。旧数据损坏/类型不符一律清掉,绝不闪退。 */
     fun init(context: Context) {
-        val p = openPrefs(context.applicationContext)
-        prefs = p
-        val url = p.getString(KEY_URL, "") ?: ""
-        val user = p.getString(KEY_USER, "") ?: ""
-        val pass = p.getString(KEY_PASS, "") ?: ""
-        config = if (url.isNotEmpty() && user.isNotEmpty() && pass.isNotEmpty()) {
-            Config(url, user, pass)
-        } else null
-        serverInfo = if (config != null) p.getString(KEY_INFO, "") ?: "" else ""
+        runCatching {
+            val p = openPrefs(context.applicationContext)
+            prefs = p
+            val url = runCatching { p.getString(KEY_URL, "") }.getOrNull() ?: ""
+            val user = runCatching { p.getString(KEY_USER, "") }.getOrNull() ?: ""
+            val pass = runCatching { p.getString(KEY_PASS, "") }.getOrNull() ?: ""
+            config = if (url.isNotEmpty() && user.isNotEmpty() && pass.isNotEmpty()) {
+                Config(url, user, pass)
+            } else null
+            serverInfo = if (config != null) {
+                runCatching { p.getString(KEY_INFO, "") }.getOrNull() ?: ""
+            } else ""
+        }.onFailure {
+            prefs = null; config = null; serverInfo = ""
+            runCatching { context.applicationContext.deleteSharedPreferences("subsonic") }
+        }
     }
 
     /**
@@ -204,18 +211,30 @@ object Subsonic {
     private const val KEY_PASS = "pass"
     private const val KEY_INFO = "server_info"
 
-    private fun openPrefs(context: Context): SharedPreferences = try {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context, "subsonic", masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    } catch (e: Exception) {
-        // Keystore 异常时退回普通存储,保证功能可用(密码明文,仅极端情况)
-        context.getSharedPreferences("subsonic_plain", Context.MODE_PRIVATE)
+    private fun openPrefs(context: Context): SharedPreferences {
+        // 同 Qobuz:解密异常发生在读取时,创建后探读全部条目,
+        // 旧 keyset 损坏/密钥失效就清掉重建,还不行退回普通存储,绝不抛到启动路径。
+        fun createEncrypted(): SharedPreferences {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            val p = EncryptedSharedPreferences.create(
+                context, "subsonic", masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+            p.all // 探读:触发全部条目解密
+            return p
+        }
+        return runCatching { createEncrypted() }
+            .recoverCatching {
+                runCatching { context.deleteSharedPreferences("subsonic") }
+                createEncrypted()
+            }
+            .getOrElse {
+                // Keystore 异常时退回普通存储,保证功能可用(密码明文,仅极端情况)
+                context.getSharedPreferences("subsonic_plain", Context.MODE_PRIVATE)
+            }
     }
 
     /** 规范化用户输入:没写协议补 http://,去掉尾部斜杠和空白 */
