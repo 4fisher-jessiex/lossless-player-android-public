@@ -87,4 +87,57 @@ object Net {
             }
         }.getOrNull()
     }
+    /** 原始响应:状态码 + 响应体文本。Tidal/Deezer 要按状态码和错误体分步排错时用 */
+    data class RawResponse(val status: Int, val body: String) {
+        val json: JSONObject? get() = runCatching { JSONObject(body) }.getOrNull()
+    }
+
+    /** GET 原始响应;网络错误返回 null,HTTP 非 200 也照常返回(调用方看 status) */
+    suspend fun getRaw(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+    ): RawResponse? = requestRaw(url, null, null, headers)
+
+    /** POST 原始 body,返回原始响应;网络错误返回 null */
+    suspend fun postRaw(
+        url: String,
+        body: String,
+        contentType: String = "application/json",
+        headers: Map<String, String> = emptyMap(),
+    ): RawResponse? = requestRaw(url, body, contentType, headers)
+
+    /** POST 表单,返回原始响应;网络错误返回 null */
+    suspend fun postFormRaw(
+        url: String,
+        form: Map<String, String>,
+        headers: Map<String, String> = emptyMap(),
+    ): RawResponse? {
+        val body = form.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
+        return postRaw(url, body, "application/x-www-form-urlencoded", headers)
+    }
+
+    private suspend fun requestRaw(
+        url: String,
+        body: String?,
+        contentType: String?,
+        headers: Map<String, String>,
+    ): RawResponse? = withContext(Dispatchers.IO) {
+        runCatching {
+            val builder = Request.Builder().url(url)
+            if (body != null) {
+                builder.post(
+                    body.toRequestBody(
+                        (contentType ?: "application/json").toMediaType()
+                    )
+                )
+            }
+            if (headers.keys.none { it.equals("User-Agent", true) }) {
+                builder.header("User-Agent", BROWSER_UA)
+            }
+            for ((k, v) in headers) builder.header(k, v)
+            client.newCall(builder.build()).execute().use { resp ->
+                RawResponse(resp.code, resp.body?.string() ?: "")
+            }
+        }.getOrNull()
+    }
 }
