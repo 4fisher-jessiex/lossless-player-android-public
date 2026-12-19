@@ -41,6 +41,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.invokeOnCancellation
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -292,26 +293,27 @@ class PlayerEngine(context: Context) {
             if (candidate == null) {
                 candidate = findFallback(track, tried) ?: return false
             }
-            tried += candidate.source
-            val plan = resolvePlan(candidate)
+            val cand = candidate ?: continue
+            tried += cand.source
+            val plan = resolvePlan(cand)
             if (plan != null) {
                 // 正边听边下载同一首进库:等那份下完,不重复下、不撞 .part
                 val existing = listOfNotNull(
                     Shared.currentDownload, Shared.prefetchDownload,
                 ).firstOrNull {
-                    it.track.id == candidate.id && it.mode == StreamMode.DOWNLOAD
+                    it.track.id == cand.id && it.mode == StreamMode.DOWNLOAD
                 }
                 val active = existing ?: startDownload(
-                    candidate, plan, StreamMode.DOWNLOAD, isPrefetch = false)
+                    cand, plan, StreamMode.DOWNLOAD, isPrefetch = false)
                 val path = runCatching { active.deferred.await() }.getOrNull()
                 if (path != null) {
-                    Library.markDownloaded(appContext, candidate, path)
-                    if (candidate.id != track.id) {
+                    Library.markDownloaded(appContext, cand, path)
+                    if (cand.id != track.id) {
                         Library.markDownloaded(appContext, track, path)
                     }
-                    fetchLyricsToFile(candidate, path)
+                    fetchLyricsToFile(cand, path)
                     Shared.onLibraryChanged?.invoke()
-                    AppLog.log("下载", "手动下载完成「${candidate.title}」音源=${candidate.source.label}")
+                    AppLog.log("下载", "手动下载完成「${cand.title}」音源=${cand.source.label}")
                     return true
                 }
             }
@@ -2716,7 +2718,7 @@ private class GrowingFileDataSource(
     override fun open(dataSpec: DataSpec): Long {
         uri = dataSpec.uri
         position = dataSpec.position
-        bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET) {
+        bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
             dataSpec.length
         } else {
             // seek 到估算长度之外时,报的 length 至少盖住读取位置,免得立刻 EOF
