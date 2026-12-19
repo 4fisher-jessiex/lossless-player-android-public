@@ -15,6 +15,7 @@ import java.io.File
  * 联网补全封面/专辑/歌词,移植 iOS MetadataMatcher.swift(任一来源成功即停,失败静默):
  * - 封面+专辑:iTunes Search → MusicBrainz + Cover Art Archive → Deezer(均免费免 key)
  * - 歌词:LRCLIB → 网易云音乐 → QQ 音乐,优先同步歌词存歌曲同目录同名 .lrc
+ * 歌词三个来源与 cleanedLyrics 为 internal,供 LyricsAuto 多来源补全复用。
  * 专辑名先到先得:某来源只有专辑名没封面时保留专辑名,继续找下一家要封面。
  * 封面缓存到 coversDir/<安全名>.jpg(安全名以本地文件名为准,同 iOS)。
  */
@@ -304,7 +305,7 @@ object Matcher {
 
     // MARK: - LRCLIB(歌词来源 1)
 
-    private suspend fun fetchLrclib(artist: String, title: String, durationSec: Int): String? {
+    internal suspend fun fetchLrclib(artist: String, title: String, durationSec: Int): String? {
         for ((a, t) in nameVariants(artist, title)) {
             var url = "https://lrclib.net/api/get?artist_name=${Net.enc(a)}" +
                 "&track_name=${Net.enc(t)}"
@@ -346,7 +347,7 @@ object Matcher {
     private class LyricsCandidate(val score: Int, val id: String)
 
     /** 简体名优先查;阈值 >=3,时长差 <=3 秒加 2 分;过线候选按分试前 3 个 */
-    private suspend fun fetchNeteaseLyrics(artist: String, title: String, durationSec: Int): String? {
+    internal suspend fun fetchNeteaseLyrics(artist: String, title: String, durationSec: Int): String? {
         for (term in simplifiedFirstSearchTerms(artist, title)) {
             val url = "https://music.163.com/api/search/get/web?csrf_token=&type=1" +
                 "&s=${Net.enc(term)}&offset=0&limit=10"
@@ -380,7 +381,7 @@ object Matcher {
     // MARK: - QQ 音乐(歌词来源 3)
 
     /** 简体名优先查;打分/阈值/时长加分同网易云。nobase64=1 明文,仍做实体/base64 兜底 */
-    private suspend fun fetchQQLyrics(artist: String, title: String, durationSec: Int): String? {
+    internal suspend fun fetchQQLyrics(artist: String, title: String, durationSec: Int): String? {
         for (term in simplifiedFirstSearchTerms(artist, title)) {
             val url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp" +
                 "?format=json&p=1&n=10&w=${Net.enc(term)}"
@@ -429,7 +430,7 @@ object Matcher {
      * ([offset:] 保留,它影响时间轴),保留时间轴行;纯文本歌词也接受。
      * 校验:清洗后至少 3 行有内容,否则视为没拿到。
      */
-    private fun cleanedLyrics(raw: String?): String? {
+    internal fun cleanedLyrics(raw: String?): String? {
         if (raw == null) return null
         val decoded = decodeHtmlEntities(raw)
             .replace("\r\n", "\n").replace("\r", "\n")
