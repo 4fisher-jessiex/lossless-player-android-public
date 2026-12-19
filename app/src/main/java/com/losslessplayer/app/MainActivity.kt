@@ -1,6 +1,8 @@
 package com.losslessplayer.app
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -9,6 +11,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.LruCache
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -39,9 +43,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -93,6 +94,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -154,7 +161,16 @@ sealed interface Detail {
     data class CloudAlbum(val album: AlbumItem) : Detail
     data class CloudPlaylist(val playlist: PlaylistItem) : Detail
     data class CloudArtist(val artist: ArtistItem) : Detail
+    /** 四音源聚合歌手页:ids 是各音源已知歌手 id(没有就按名字查) */
+    data class ArtistPage(
+        val name: String,
+        val coverUrl: String? = null,
+        val ids: Map<Source, String> = emptyMap(),
+    ) : Detail
     data class LocalList(val title: String, val tracks: List<Track>) : Detail
+    object Favorites : Detail
+    object UserPlaylists : Detail
+    data class UserPlaylistDetail(val playlistId: String) : Detail
     object SubsonicLibrary : Detail
 }
 
@@ -173,9 +189,10 @@ class AppVm(val context: Context) {
     var localLoading by mutableStateOf(false)
     var enriching by mutableStateOf(false)
 
-    var discover by mutableStateOf<List<DiscoverSection>>(emptyList())
+    var discover by mutableStateOf<List<DiscoverBlock>>(emptyList())
     var discoverLoading by mutableStateOf(false)
     var discoverDone by mutableStateOf(false)
+    var refreshingSections by mutableStateOf<Set<String>>(emptySet())
 
     var query by mutableStateOf("")
     var searching by mutableStateOf(false)
@@ -189,6 +206,10 @@ class AppVm(val context: Context) {
     var downloading by mutableStateOf<Set<String>>(emptySet())
     var qobuzLoggedIn by mutableStateOf(false)
     var subsonicConfigured by mutableStateOf(false)
+    var tidalConfigured by mutableStateOf(false)
+    var deezerConfigured by mutableStateOf(false)
+    var accountStatuses by mutableStateOf<List<AccountStatus>>(emptyList())
+    var checkingAccounts by mutableStateOf(false)
 
     /** 迷你播放栏展开态:false=左下角小胶囊,true=整条居中。只在歌曲页显示。 */
     var miniExpanded by mutableStateOf(false)
@@ -197,17 +218,55 @@ class AppVm(val context: Context) {
     private var debounceJob: Job? = null
 
     init {
-        // 两个音源初始化各自兜底:任一旧数据/加密存储出问题只影响该音源,不闪退
+        // 各音源初始化各自兜底:任一旧数据/加密存储出问题只影响该音源,不闪退
+        runCatching { AppLog.init(context) }
         runCatching { Qobuz.init(context) }
         runCatching { Subsonic.init(context) }
-        qobuzLoggedIn = runCatching { Qobuz.isLoggedIn }.getOrDefault(false)
-        subsonicConfigured = runCatching { Subsonic.isConfigured }.getOrDefault(false)
+        runCatching { TidalService.init(context) }
+        runCatching { DeezerService.init(context) }
+        runCatching { UserLibrary.init(context) }
+        runCatching { LyricsAuto.init(context) }
+        refreshConfiguredFlags()
+        runCatching { AppLog.log("启动", "无损播放器启动,开始账号自检") }
         engine.onLibraryChanged = {
             libraryTick++
             refreshLocal(quiet = true)
         }
         refreshLocal()
         loadDiscover()
+        checkAccounts()
+    }
+
+    fun refreshConfiguredFlags() {
+        qobuzLoggedIn = runCatching { Qobuz.isLoggedIn }.getOrDefault(false)
+        subsonicConfigured = runCatching { Subsonic.isConfigured }.getOrDefault(false)
+        tidalConfigured = runCatching { TidalService.isConfigured }.getOrDefault(false)
+        deezerConfigured = runCatching { DeezerService.isConfigured }.getOrDefault(false)
+    }
+
+    /** 启动自检 + 设置页手动重检:结果进 accountStatuses 徽标 */
+    fun checkAccounts() {
+        if (checkingAccounts) return
+        checkingAccounts = true
+        scope.launch {
+            val result = runCatching { AccountHealth.checkAll() }.getOrNull()
+            if (result != null) accountStatuses = result
+            refreshConfiguredFlags()
+            checkingAccounts = false
+        }
+    }
+
+    fun accountStatus(source: Source): AccountStatus? =
+        accountStatuses.firstOrNull { it.source == source }
+
+    fun openArtist(name: String, coverUrl: String? = null, source: Source? = null, id: String = "") {
+        val clean = name.trim()
+        if (clean.isEmpty() || clean == "未知歌手") return
+        detail = Detail.ArtistPage(
+            clean, coverUrl,
+            if (source != null && id.isNotBlank()) mapOf(source to id) else emptyMap(),
+        )
+        showSettings = false
     }
 
     fun refreshLocal(quiet: Boolean = false) {
@@ -221,19 +280,29 @@ class AppVm(val context: Context) {
     fun loadDiscover(force: Boolean = false) {
         if (discoverLoading || (discoverDone && !force)) return
         discoverLoading = true
-        if (force) discover = emptyList()
+        // force 刷新保留旧内容:新板块回来才替换,失败/为空旧板块不消失
         scope.launch {
             runCatching {
-                Discover.load { section ->
-                    // 逐个上屏：同名板块替换，否则追加
-                    discover = discover.filter {
-                        it.title != section.title || it.subtitle != section.subtitle
-                    } + section
-                }
+                Discover.loadAll { block -> upsertDiscover(block) }
             }
             discoverLoading = false
             discoverDone = true
         }
+    }
+
+    fun refreshDiscoverSection(key: String) {
+        if (key in refreshingSections) return
+        refreshingSections = refreshingSections + key
+        scope.launch {
+            val block = runCatching { Discover.loadSection(key) }.getOrNull()
+            if (block != null) upsertDiscover(block)
+            refreshingSections = refreshingSections - key
+        }
+    }
+
+    private fun upsertDiscover(block: DiscoverBlock) {
+        discover = (discover.filter { it.key != block.key } + block)
+            .sortedBy { Discover.sectionOrder.indexOf(it.key).let { i -> if (i < 0) 99 else i } }
     }
 
     fun onQueryChange(q: String) {
@@ -271,9 +340,11 @@ class AppVm(val context: Context) {
                         if (seq == searchSeq) searchResults = searchResults + (source to r)
                     }
                 }
-                // 在线音源只剩私人服务器 + Qobuz
+                // 分区顺序:本地 → 私人/Qobuz 按优先级 → Tidal → Deezer(未配置不搜不显示)
                 if (subsonicConfigured) add(Source.SUBSONIC) { Subsonic.search(query) }
                 if (qobuzLoggedIn) add(Source.QOBUZ) { Qobuz.searchTracks(query) }
+                if (tidalConfigured) add(Source.TIDAL) { TidalService.search(query) }
+                if (deezerConfigured) add(Source.DEEZER) { DeezerService.search(query) }
                 jobs.forEach { it.join() }
             }
             if (seq == searchSeq) searchLoading = false
@@ -756,7 +827,11 @@ private fun TrackRow(
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.padding(top = 2.dp)) {
                 SmallChip(track.source.label)
-                if (track.quality.isNotBlank()) SmallChip(track.quality, Orange)
+                // 格式小标签(FLAC 24bit/192kHz 等),没有就不占位
+                track.formatInfo?.tags.orEmpty().take(3).forEach { SmallChip(it, Orange) }
+                if (track.formatInfo?.tags.isNullOrEmpty() && track.quality.isNotBlank()) {
+                    SmallChip(track.quality, Orange)
+                }
                 if (track.vip) SmallChip("VIP", Color(0xFFDC2626))
             }
         }
@@ -764,6 +839,7 @@ private fun TrackRow(
             Text(formatTime(track.durationSec), fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        TrackActionButtons(vm, track)
         if (showDownload && track.source != Source.LOCAL) {
             when {
                 vm.isDownloaded(track) ->
@@ -778,6 +854,225 @@ private fun TrackRow(
             }
         }
         menu?.invoke()
+    }
+}
+
+
+/** 歌曲行/播放页共用:爱心收藏 + 加入歌单 */
+@Composable
+private fun TrackActionButtons(vm: AppVm, track: Track, big: Boolean = false) {
+    var showAdd by remember(track.id) { mutableStateOf(false) }
+    val favorite = UserLibrary.isFavorite(track)
+    val size = if (big) 44.dp else 34.dp
+    IconButton(
+        onClick = {
+            val now = UserLibrary.toggleFavorite(track)
+            vm.message = if (now) "已收藏「${track.displayTitle}」" else "已取消收藏"
+        },
+        modifier = Modifier.size(size),
+    ) {
+        Text(if (favorite) "♥" else "♡", fontSize = if (big) 24.sp else 19.sp,
+            color = if (favorite) Color(0xFFE11D48)
+            else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    IconButton(onClick = { showAdd = true }, modifier = Modifier.size(size)) {
+        Text("＋☰", fontSize = if (big) 17.sp else 14.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (showAdd) {
+        AddToPlaylistDialog(vm, track) { showAdd = false }
+    }
+}
+
+@Composable
+private fun AddToPlaylistDialog(vm: AppVm, track: Track, onDismiss: () -> Unit) {
+    var newName by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("加入歌单") },
+        text = {
+            Column {
+                Text("「${track.displayTitle}」· ${track.displayArtist}",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(10.dp))
+                if (UserLibrary.playlists.isEmpty()) {
+                    Text("还没有自建歌单,在下面新建一个。", fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    LazyColumn(Modifier.height(220.dp)) {
+                        items(UserLibrary.playlists, key = { it.id }) { playlist ->
+                            val inside = UserLibrary.contains(playlist.id, track)
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable {
+                                        val now = UserLibrary.toggleInPlaylist(track, playlist.id)
+                                        vm.message = if (now) "已加入「${playlist.name}」"
+                                        else "已移出「${playlist.name}」"
+                                    }
+                                    .padding(vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CoverImageUrl(playlist.coverUrl, playlist.name,
+                                    Modifier.size(40.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(playlist.name, fontSize = 15.sp, maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis)
+                                    Text("${playlist.tracks.size} 首", fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Text(if (inside) "✓" else "＋", fontSize = 18.sp,
+                                    color = if (inside) Orange
+                                    else MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(newName, { newName = it },
+                        Modifier.weight(1f), label = { Text("新建歌单") },
+                        singleLine = true, shape = RoundedCornerShape(12.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            val created = UserLibrary.createPlaylist(newName, adding = track)
+                            if (created != null) {
+                                vm.message = "已建歌单「${created.name}」并加入"
+                                onDismiss()
+                            }
+                        },
+                        enabled = newName.isNotBlank(),
+                    ) { Text("新建") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
+    )
+}
+
+/** 音源徽标:四家各一个色,深浅色都看得清 */
+@Composable
+private fun SourceBadge(source: Source, dim: Boolean = false) {
+    val color = when (source) {
+        Source.LOCAL -> MaterialTheme.colorScheme.onSurfaceVariant
+        Source.SUBSONIC -> Color(0xFF0D9488)
+        Source.QOBUZ -> Color(0xFF2563EB)
+        Source.TIDAL -> Color(0xFF7C3AED)
+        Source.DEEZER -> Color(0xFFDB2777)
+    }
+    Surface(
+        color = color.copy(alpha = if (dim) 0.08f else 0.14f),
+        shape = RoundedCornerShape(50),
+    ) {
+        Text(source.label, fontSize = 11.sp, color = color,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
+    }
+}
+
+/** 歌手卡片横滑行(搜索分区/歌手栏共用),点进四音源聚合歌手页 */
+@Composable
+private fun ArtistCardRow(vm: AppVm, artists: List<ArtistItem>) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        items(artists, key = { "${it.source}-${it.id}-${it.name}" }) { artist ->
+            Column(
+                Modifier.width(76.dp).clickable {
+                    vm.openArtist(artist.name, artist.coverUrl, artist.source, artist.id)
+                },
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(Modifier.size(68.dp).clip(CircleShape)) {
+                    CoverImageUrl(artist.coverUrl, artist.name,
+                        Modifier.fillMaxSize(), cornerDp = 34)
+                }
+                Spacer(Modifier.height(5.dp))
+                Text(artist.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    fontSize = 12.sp, textAlign = TextAlign.Center)
+                Text(artist.source.label, fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+/** 从搜索结果派生歌手卡片(按歌手去重,带各音源 artistId) */
+private fun artistsFromTracks(tracks: List<Track>): List<ArtistItem> =
+    tracks.filter { it.displayArtist != "未知歌手" }
+        .distinctBy { NameMatch.norm(it.artist) }
+        .map {
+            ArtistItem(
+                id = it.artistId.orEmpty().ifBlank { it.artist },
+                name = it.displayArtist,
+                coverUrl = it.coverUrl,
+                source = it.source,
+            )
+        }.take(12)
+
+/**
+ * 下拉刷新容器(nestedScroll 实现,不引实验 API):
+ * 列表在顶部继续下拉累积位移,松手超阈值触发刷新。
+ */
+@Composable
+private fun PullRefreshBox(
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    var pullPx by remember { mutableStateOf(0f) }
+    val connection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (pullPx > 0f && available.y < 0f) {
+                    val consumed = maxOf(available.y, -pullPx)
+                    pullPx += consumed
+                    return Offset(0f, consumed)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset, available: Offset, source: NestedScrollSource,
+            ): Offset {
+                if (available.y > 0f && source == NestedScrollSource.UserInput) {
+                    pullPx = (pullPx + available.y * 0.55f).coerceAtMost(220f)
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (pullPx > 150f && !refreshing) onRefresh()
+                pullPx = 0f
+                return Velocity.Zero
+            }
+        }
+    }
+    LaunchedEffect(refreshing) { if (!refreshing) pullPx = 0f }
+    Box(Modifier.fillMaxSize().nestedScroll(connection)) {
+        content()
+        val shown = if (refreshing) 44f else pullPx
+        if (shown > 4f) {
+            Surface(
+                tonalElevation = 3.dp, shadowElevation = 4.dp,
+                shape = CircleShape,
+                modifier = Modifier.align(Alignment.TopCenter)
+                    .padding(top = 8.dp).size(38.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (refreshing || pullPx > 150f) {
+                        CircularProgressIndicator(Modifier.size(20.dp),
+                            strokeWidth = 2.dp, color = Orange)
+                    } else {
+                        Text("↓", fontSize = 18.sp, color = Orange)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -842,7 +1137,7 @@ private fun HomeScreen(vm: AppVm) {
             onValueChange = { vm.onQueryChange(it) },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
                 .onFocusChanged { if (it.isFocused) vm.miniExpanded = false },
-            placeholder = { Text("搜歌名或歌手，本地/私人服务器/Qobuz 一起搜") },
+            placeholder = { Text("搜歌名或歌手，本地/私人/Qobuz/Tidal/Deezer 一起搜") },
             leadingIcon = { Text("🔍", fontSize = 15.sp) },
             trailingIcon = if (vm.query.isNotEmpty()) {
                 { IconButton(onClick = { vm.onQueryChange("") }) { Text("✕") } }
@@ -853,6 +1148,10 @@ private fun HomeScreen(vm: AppVm) {
             keyboardActions = KeyboardActions(onSearch = { vm.search(vm.query) }),
         )
 
+        PullRefreshBox(
+            refreshing = vm.discoverLoading && vm.discoverDone,
+            onRefresh = { vm.refreshLocal(quiet = true); vm.loadDiscover(force = true) },
+        ) {
         LazyColumn(Modifier.fillMaxSize(), state = listState) {
             if (vm.searching) {
                 item {
@@ -870,7 +1169,7 @@ private fun HomeScreen(vm: AppVm) {
                     }
                 }
                 searchSectionItems(vm, "local", "本地", vm.localResults, showDownload = false)
-                // 私人服务器与 Qobuz 分区按音源优先级排
+                // 私人服务器与 Qobuz 分区按音源优先级排,其后 Tidal、Deezer
                 for (src in sourcePriority.order) {
                     when (src) {
                         Source.SUBSONIC -> if (vm.subsonicConfigured) {
@@ -894,11 +1193,50 @@ private fun HomeScreen(vm: AppVm) {
                                 }
                             }
                         }
-                        Source.LOCAL -> Unit
+                        else -> Unit
                     }
+                }
+                if (vm.tidalConfigured) {
+                    searchSectionItems(vm, "tidal", "Tidal", vm.searchResults[Source.TIDAL])
+                }
+                if (vm.deezerConfigured) {
+                    searchSectionItems(vm, "deezer", "Deezer", vm.searchResults[Source.DEEZER])
                 }
                 item { Spacer(Modifier.height(24.dp)) }
             } else {
+                // 收藏 + 自建歌单入口
+                item {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Card(
+                            Modifier.weight(1f).clickable { vm.detail = Detail.Favorites },
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer),
+                        ) {
+                            Column(Modifier.padding(16.dp)) {
+                                Text("♥ 我的收藏", fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                                    color = Color(0xFFE11D48))
+                                Spacer(Modifier.height(4.dp))
+                                Text("${UserLibrary.favorites.size} 首", fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        Card(
+                            Modifier.weight(1f).clickable { vm.detail = Detail.UserPlaylists },
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        ) {
+                            Column(Modifier.padding(16.dp)) {
+                                Text("☰ 我的歌单", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                Spacer(Modifier.height(4.dp))
+                                Text("${UserLibrary.playlists.size} 张自建歌单", fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
                 // 私人服务器入口
                 if (vm.subsonicConfigured) {
                     item {
@@ -935,7 +1273,7 @@ private fun HomeScreen(vm: AppVm) {
                             Column(Modifier.padding(16.dp)) {
                                 Text("登录 Qobuz 看官方推荐", fontWeight = FontWeight.Bold)
                                 Spacer(Modifier.height(4.dp))
-                                Text("点这里去 Qobuz 页填一次 token；在线音源只有私人服务器和 Qobuz，点歌按音源优先级找。",
+                                Text("点这里去 Qobuz 页填一次 token；在线音源有私人服务器、Qobuz、Tidal、Deezer，点歌按音源优先级找。",
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -953,23 +1291,40 @@ private fun HomeScreen(vm: AppVm) {
                     }
                 }
                 for (section in vm.discover) {
-                    item(key = "disc-head-${section.title}-${section.subtitle}") {
-                        SectionHeader(section.title, section.subtitle)
+                    item(key = "disc-head-${section.key}") {
+                        SectionHeader(section.title, section.subtitle) {
+                            if (section.key in vm.refreshingSections) {
+                                CircularProgressIndicator(Modifier.size(16.dp),
+                                    strokeWidth = 2.dp, color = Orange)
+                            } else {
+                                IconButton(onClick = { vm.refreshDiscoverSection(section.key) }) {
+                                    Text("↻", fontSize = 17.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            if (section.tracks.isNotEmpty()) {
+                                TextButton(onClick = { vm.engine.play(section.tracks, 0) }) {
+                                    Text("▶ 播放全部")
+                                }
+                            }
+                        }
                     }
                     if (section.albums.isNotEmpty() || section.playlists.isNotEmpty()) {
-                        item(key = "disc-row-${section.title}-${section.subtitle}") {
+                        item(key = "disc-row-${section.key}") {
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                items(section.albums) { album ->
-                                    AlbumCard(album.coverUrl, album.title, album.artist) {
+                                items(section.albums, key = { "a-${it.source}-${it.id}" }) { album ->
+                                    AlbumCard(album.coverUrl, album.title,
+                                        "${album.artist} · ${album.source.label}") {
                                         vm.detail = Detail.CloudAlbum(album)
                                     }
                                 }
-                                items(section.playlists) { playlist ->
+                                items(section.playlists, key = { "p-${it.source}-${it.id}" }) { playlist ->
                                     AlbumCard(playlist.coverUrl, playlist.title,
-                                        if (playlist.trackCount > 0) "${playlist.trackCount} 首" else "歌单") {
+                                        (if (playlist.trackCount > 0) "${playlist.trackCount} 首 · "
+                                        else "") + playlist.source.label) {
                                         vm.detail = Detail.CloudPlaylist(playlist)
                                     }
                                 }
@@ -978,7 +1333,7 @@ private fun HomeScreen(vm: AppVm) {
                     }
                     if (section.tracks.isNotEmpty()) {
                         val shown = section.tracks.take(10)
-                        itemsIndexed(shown, key = { i, t -> "disc-${section.title}-${section.subtitle}-$i-${t.id}" }) { i, t ->
+                        itemsIndexed(shown, key = { i, t -> "disc-${section.key}-$i-${t.id}" }) { i, t ->
                             TrackRow(vm, t, section.tracks, i, numberLabel = "${i + 1}")
                         }
                     }
@@ -1027,6 +1382,7 @@ private fun HomeScreen(vm: AppVm) {
                 item { Spacer(Modifier.height(24.dp)) }
             }
         }
+        }
     }
 }
 
@@ -1067,6 +1423,10 @@ private fun androidx.compose.foundation.lazy.LazyListScope.searchSectionItems(
             }
         }
     }
+    val artists = artistsFromTracks(tracks)
+    if (artists.isNotEmpty()) {
+        item(key = "search-artists-$key") { ArtistCardRow(vm, artists) }
+    }
     itemsIndexed(shown, key = { i, t -> "search-$key-$i-${t.id}" }) { i, t ->
         TrackRow(vm, t, tracks, i, showDownload = showDownload)
     }
@@ -1076,36 +1436,93 @@ private fun androidx.compose.foundation.lazy.LazyListScope.searchSectionItems(
 
 @Composable
 private fun AlbumsScreen(vm: AppVm) {
-    val albums = remember(vm.localTracks) {
-        vm.localTracks.groupBy { it.album }.entries
+    val localAlbums = remember(vm.localTracks) {
+        vm.localTracks.groupBy { it.displayAlbum }.entries
             .sortedBy { it.key.lowercase() }
     }
+    var blocks by remember { mutableStateOf<List<DiscoverBlock>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var loaded by remember { mutableStateOf(false) }
+    var reloadTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(reloadTick) {
+        loading = true
+        // 刷新失败保留旧板块:新结果为空不覆盖
+        runCatching {
+            Discover.loadAlbumBrowse { block ->
+                blocks = (blocks.filter { it.key != block.key } + block)
+                    .sortedBy { listOf("albums-private", "albums-qobuz-new",
+                        "albums-qobuz-hot", "albums-tidal", "albums-deezer")
+                        .indexOf(it.key).let { i -> if (i < 0) 99 else i } }
+            }
+        }
+        loading = false
+        loaded = true
+    }
     Column(Modifier.fillMaxSize()) {
-        Text("专辑", fontSize = 22.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 8.dp))
-        if (albums.isEmpty()) {
-            EmptyCard("还没有专辑", "导入或下载歌曲后，这里按专辑排成墙。")
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                contentPadding = PaddingValues(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                gridItems(albums) { (name, tracks) ->
-                    Column(Modifier.clickable {
-                        vm.detail = Detail.LocalList(name, tracks)
-                    }) {
-                        CoverImage(tracks.first(), Modifier.fillMaxWidth().aspectRatio(1f),
-                            cornerDp = 12, refreshTick = vm.libraryTick)
-                        Spacer(Modifier.height(6.dp))
-                        Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                        Text("${tracks.first().artist} · ${tracks.size} 首", maxLines = 1,
-                            overflow = TextOverflow.Ellipsis, fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("专辑", fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f))
+            if (loading) CircularProgressIndicator(Modifier.size(17.dp),
+                strokeWidth = 2.dp, color = Orange)
+            IconButton(onClick = { reloadTick++ }) { Text("↻", fontSize = 20.sp) }
+        }
+        PullRefreshBox(refreshing = loading && loaded, onRefresh = { reloadTick++ }) {
+            LazyColumn(Modifier.fillMaxSize()) {
+                if (localAlbums.isNotEmpty()) {
+                    item { SectionHeader("本地专辑", "${localAlbums.size} 张") }
+                    val rows = localAlbums.chunked(2)
+                    items(rows, key = { row -> "local-alb-${row.first().key}" }) { row ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            for ((name, tracks) in row) {
+                                Column(Modifier.weight(1f).clickable {
+                                    vm.detail = Detail.LocalList(name, tracks)
+                                }) {
+                                    CoverImage(tracks.first(),
+                                        Modifier.fillMaxWidth().aspectRatio(1f),
+                                        cornerDp = 12, refreshTick = vm.libraryTick)
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    Text("${tracks.first().displayArtist} · ${tracks.size} 首",
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
+                        }
                     }
                 }
+                for (block in blocks) {
+                    item(key = "alb-head-${block.key}") {
+                        SectionHeader(block.title, block.subtitle)
+                    }
+                    item(key = "alb-row-${block.key}") {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            items(block.albums, key = { "${it.source}-${it.id}" }) { album ->
+                                AlbumCard(album.coverUrl, album.title,
+                                    "${album.artist} · ${album.source.label}") {
+                                    vm.detail = Detail.CloudAlbum(album)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (loaded && localAlbums.isEmpty() && blocks.isEmpty() && !loading) {
+                    item {
+                        EmptyCard("还没有专辑",
+                            "导入本地歌曲,或配置私人服务器、登录 Qobuz/Tidal/Deezer 后,这里会出现各音源推荐专辑。",
+                            "重新加载") { reloadTick++ }
+                    }
+                }
+                item { Spacer(Modifier.height(24.dp)) }
             }
         }
     }
@@ -1113,43 +1530,88 @@ private fun AlbumsScreen(vm: AppVm) {
 
 @Composable
 private fun ArtistsScreen(vm: AppVm) {
-    val artists = remember(vm.localTracks) {
-        vm.localTracks.groupBy { it.artist }.entries
+    val localArtists = remember(vm.localTracks) {
+        vm.localTracks.groupBy { it.displayArtist }.entries
             .sortedBy { it.key.lowercase() }
     }
+    var blocks by remember { mutableStateOf<List<ArtistBlock>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var loaded by remember { mutableStateOf(false) }
+    var reloadTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(reloadTick) {
+        loading = true
+        runCatching {
+            Discover.loadArtistBrowse { block ->
+                blocks = (blocks.filter { it.key != block.key } + block)
+                    .sortedBy { listOf("artists-private", "artists-qobuz",
+                        "artists-tidal", "artists-deezer")
+                        .indexOf(it.key).let { i -> if (i < 0) 99 else i } }
+            }
+        }
+        loading = false
+        loaded = true
+    }
     Column(Modifier.fillMaxSize()) {
-        Text("歌手", fontSize = 22.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 8.dp))
-        if (artists.isEmpty()) {
-            EmptyCard("还没有歌手", "导入或下载歌曲后，这里按歌手列出来。")
-        } else {
-            LazyColumn {
-                items(artists, key = { it.key }) { (name, tracks) ->
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clickable { vm.detail = Detail.LocalList(name, tracks) }
-                            .padding(horizontal = 16.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            Modifier.size(48.dp).clip(CircleShape)
-                                .background(Brush.linearGradient(listOf(OrangeSoft, OrangeDeep))),
-                            contentAlignment = Alignment.Center,
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("歌手", fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f))
+            if (loading) CircularProgressIndicator(Modifier.size(17.dp),
+                strokeWidth = 2.dp, color = Orange)
+            IconButton(onClick = { reloadTick++ }) { Text("↻", fontSize = 20.sp) }
+        }
+        PullRefreshBox(refreshing = loading && loaded, onRefresh = { reloadTick++ }) {
+            LazyColumn(Modifier.fillMaxSize()) {
+                if (localArtists.isNotEmpty()) {
+                    item { SectionHeader("本地歌手", "${localArtists.size} 位 · 点进看四音源聚合") }
+                    items(localArtists, key = { "local-art-${it.key}" }) { (name, tracks) ->
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable {
+                                    vm.openArtist(name, tracks.firstOrNull()?.coverUrl)
+                                }
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(name.trim().firstOrNull()?.toString() ?: "♪",
-                                color = Color.White, fontWeight = FontWeight.Bold, fontSize = 19.sp)
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp)
-                            Text("${tracks.size} 首 · ${tracks.map { it.album }.distinct().size} 张专辑",
-                                fontSize = 12.sp,
+                            Box(
+                                Modifier.size(48.dp).clip(CircleShape)
+                                    .background(Brush.linearGradient(listOf(OrangeSoft, OrangeDeep))),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(name.trim().firstOrNull()?.toString() ?: "♪",
+                                    color = Color.White, fontWeight = FontWeight.Bold,
+                                    fontSize = 19.sp)
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    fontSize = 15.sp)
+                                Text("本地 ${tracks.size} 首 · " +
+                                    "${tracks.map { it.displayAlbum }.distinct().size} 张专辑",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Text("›", fontSize = 20.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Text("›", fontSize = 20.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
+                for (block in blocks) {
+                    item(key = "art-head-${block.key}") {
+                        SectionHeader(block.title, block.subtitle)
+                    }
+                    item(key = "art-row-${block.key}") {
+                        ArtistCardRow(vm, block.artists)
+                    }
+                }
+                if (loaded && localArtists.isEmpty() && blocks.isEmpty() && !loading) {
+                    item {
+                        EmptyCard("还没有歌手",
+                            "导入本地歌曲,或配置私人服务器、登录 Qobuz/Tidal/Deezer 后,这里会出现各音源热门歌手。",
+                            "重新加载") { reloadTick++ }
+                    }
+                }
+                item { Spacer(Modifier.height(24.dp)) }
             }
         }
     }
@@ -1214,9 +1676,10 @@ private fun QobuzScreen(vm: AppVm) {
                                     val r = Qobuz.login(userId.trim(), token.trim())
                                     loggingIn = false
                                     r.onSuccess {
-                                        vm.qobuzLoggedIn = true
+                                        vm.refreshConfiguredFlags()
                                         vm.message = "Qobuz 登录成功"
                                         vm.loadDiscover(force = true)
+                                        vm.checkAccounts()
                                     }.onFailure {
                                         vm.message = "登录失败：${it.message ?: "检查 USER_ID 和 token"}"
                                     }
@@ -1251,7 +1714,8 @@ private fun QobuzScreen(vm: AppVm) {
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         TextButton(onClick = {
-                            Qobuz.logout(); vm.qobuzLoggedIn = false; result = null
+                            Qobuz.logout(); vm.refreshConfiguredFlags(); result = null
+                            vm.loadDiscover(force = true); vm.checkAccounts()
                         }) { Text("退出 / 更换账号") }
                     }
                 }
@@ -1305,7 +1769,7 @@ private fun QobuzScreen(vm: AppVm) {
                     items(r.artists, key = { "q-artist-${it.id}" }) { a ->
                         CloudRow(a.coverUrl, a.name,
                             if (a.albumCount > 0) "${a.albumCount} 张专辑" else "歌手", circle = true) {
-                            vm.detail = Detail.CloudArtist(a)
+                            vm.openArtist(a.name, a.coverUrl, a.source, a.id)
                         }
                     }
                 }
@@ -1406,22 +1870,63 @@ private fun DetailScreen(vm: AppVm, detail: Detail) {
             }
         }
         is Detail.CloudAlbum -> CloudTracksDetail(
-            vm, title = detail.album.title, subtitle = detail.album.artist,
-            coverUrl = detail.album.coverUrl, loadKey = "album-${detail.album.source}-${detail.album.id}",
-            loader = {
-                if (detail.album.source == Source.SUBSONIC) Subsonic.albumTracks(detail.album.id)
-                else Qobuz.albumTracks(detail.album.id)
-            },
+            vm, title = detail.album.title,
+            subtitle = "${detail.album.artist} · ${detail.album.source.label}",
+            coverUrl = detail.album.coverUrl,
+            loadKey = "album-${detail.album.source}-${detail.album.id}",
+            loader = { albumTracksFor(detail.album) },
         )
         is Detail.CloudPlaylist -> CloudTracksDetail(
-            vm, title = detail.playlist.title, subtitle = "歌单",
-            coverUrl = detail.playlist.coverUrl, loadKey = "playlist-${detail.playlist.id}",
-            loader = { Qobuz.playlistTracks(detail.playlist.id) },
+            vm, title = detail.playlist.title,
+            subtitle = "歌单 · ${detail.playlist.source.label}",
+            coverUrl = detail.playlist.coverUrl,
+            loadKey = "playlist-${detail.playlist.source}-${detail.playlist.id}",
+            loader = { playlistTracksFor(detail.playlist) },
         )
-        is Detail.CloudArtist -> CloudArtistDetail(vm, detail.artist)
+        is Detail.CloudArtist -> ArtistPageScreen(
+            vm, detail.artist.name, detail.artist.coverUrl,
+            mapOf(detail.artist.source to detail.artist.id),
+        )
+        is Detail.ArtistPage -> ArtistPageScreen(vm, detail.name, detail.coverUrl, detail.ids)
+        is Detail.Favorites -> FavoritesScreen(vm)
+        is Detail.UserPlaylists -> UserPlaylistsScreen(vm)
+        is Detail.UserPlaylistDetail -> UserPlaylistDetailScreen(vm, detail.playlistId)
         is Detail.SubsonicLibrary -> SubsonicLibraryScreen(vm)
     }
 }
+
+/** 专辑曲目按原音源取;Tidal/Deezer 契约无 albumTracks,按专辑名+歌手搜原音源筛 */
+private suspend fun albumTracksFor(album: AlbumItem): List<Track> = when (album.source) {
+    Source.SUBSONIC -> Subsonic.albumTracks(album.id)
+    Source.QOBUZ -> Qobuz.albumTracks(album.id)
+    Source.TIDAL -> runCatching { TidalService.albumTracks(album.id) }
+        .getOrDefault(emptyList())
+        .ifEmpty { searchAlbumTracks(album) { TidalService.search(it) } }
+    Source.DEEZER -> runCatching { DeezerService.albumTracks(album.id) }
+        .getOrDefault(emptyList())
+        .ifEmpty { searchAlbumTracks(album) { DeezerService.search(it) } }
+    Source.LOCAL -> emptyList()
+}
+
+private suspend fun searchAlbumTracks(
+    album: AlbumItem, search: suspend (String) -> List<Track>,
+): List<Track> {
+    val byAlbum = runCatching { search("${album.artist} ${album.title}") }
+        .getOrDefault(emptyList())
+        .filter { NameMatch.norm(it.album) == NameMatch.norm(album.title) }
+    if (byAlbum.isNotEmpty()) return byAlbum
+    return runCatching { search(album.title) }.getOrDefault(emptyList())
+        .filter { NameMatch.norm(it.album) == NameMatch.norm(album.title) }
+}
+
+/** 歌单曲目按原音源取,点播原音源 */
+private suspend fun playlistTracksFor(playlist: PlaylistItem): List<Track> =
+    when (playlist.source) {
+        Source.QOBUZ -> Qobuz.playlistTracks(playlist.id)
+        Source.TIDAL -> TidalService.playlistTracks(playlist.id)
+        Source.DEEZER -> DeezerService.playlistTracks(playlist.id)
+        Source.SUBSONIC, Source.LOCAL -> emptyList()
+    }
 
 @Composable
 private fun CloudTracksDetail(
@@ -1514,56 +2019,535 @@ private fun CloudTracksDetail(
     }
 }
 
+// ---------------------------------------------------------------------- 歌手页(四音源聚合)
+
+private data class ArtistSourceContent(
+    val hot: List<Track> = emptyList(),
+    val albums: List<AlbumItem> = emptyList(),
+    val playlists: List<PlaylistItem> = emptyList(),
+) {
+    val found: Boolean get() = hot.isNotEmpty() || albums.isNotEmpty() || playlists.isNotEmpty()
+}
+
 @Composable
-private fun CloudArtistDetail(vm: AppVm, artist: ArtistItem) {
-    var albums by remember(artist.id) { mutableStateOf<List<AlbumItem>?>(null) }
-    var failed by remember(artist.id) { mutableStateOf(false) }
-    var reloadTick by remember(artist.id) { mutableIntStateOf(0) }
-    LaunchedEffect(artist.id, reloadTick) {
-        albums = null; failed = false
-        val r = runCatching {
-            if (artist.source == Source.SUBSONIC) Subsonic.artistAlbums(artist.id)
-            else Qobuz.artistAlbums(artist.id)
-        }.getOrNull()
-        if (r == null) failed = true else albums = r
+private fun ArtistPageScreen(
+    vm: AppVm, name: String, coverUrl: String?, ids: Map<Source, String>,
+) {
+    val priority by vm.engine.sourcePriority.collectAsState()
+    // 顺序:私人/Qobuz 按优先级,其后 Tidal、Deezer
+    val orderedSources = remember(priority) { priority.order + Source.TIDAL + Source.DEEZER }
+    fun configured(source: Source): Boolean = when (source) {
+        Source.SUBSONIC -> vm.subsonicConfigured
+        Source.QOBUZ -> vm.qobuzLoggedIn
+        Source.TIDAL -> vm.tidalConfigured
+        Source.DEEZER -> vm.deezerConfigured
+        Source.LOCAL -> true
     }
-    Column(Modifier.fillMaxSize()) {
-        PageHeader(artist.name) { vm.detail = null }
-        LazyColumn {
-            item {
-                Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(72.dp).clip(CircleShape)) {
-                        CoverImageUrl(artist.coverUrl, artist.name, Modifier.fillMaxSize(), cornerDp = 36)
+    var content by remember(name) { mutableStateOf<Map<Source, ArtistSourceContent>>(emptyMap()) }
+    var loading by remember(name) { mutableStateOf<Set<Source>>(emptySet()) }
+    var showAllHot by remember(name) { mutableStateOf(false) }
+    var reloadTick by remember(name) { mutableIntStateOf(0) }
+
+    val localTracks = remember(vm.localTracks, name) {
+        vm.localTracks.filter {
+            NameMatch.norm(it.artist) == NameMatch.norm(name) ||
+                NameMatch.norm(it.artist).contains(NameMatch.norm(name))
+        }
+    }
+
+    LaunchedEffect(name, reloadTick) {
+        val sources = orderedSources.filter { configured(it) }
+        loading = sources.toSet()
+        runCatching { AppLog.log("歌手页", "加载「$name」音源=${sources.joinToString("/") { it.label }}") }
+        coroutineScope {
+            for (source in sources) {
+                launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { loadArtistSource(source, name, ids[source].orEmpty()) }
+                            .getOrDefault(ArtistSourceContent())
                     }
-                    Spacer(Modifier.width(14.dp))
-                    Column {
-                        Text(artist.name, fontWeight = FontWeight.Bold, fontSize = 19.sp)
-                        Text(artist.source.label, fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    // 刷新失败保留旧内容:新结果为空且旧有内容时不覆盖
+                    if (result.found || content[source]?.found != true) {
+                        content = content + (source to result)
                     }
+                    loading = loading - source
                 }
-                SectionHeader("${artist.name} 的专辑")
             }
-            when {
-                failed -> item { EmptyCard("加载失败", "检查网络后重试。", "重试") { reloadTick++ } }
-                albums == null -> item {
-                    Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Orange)
-                        Spacer(Modifier.width(10.dp))
-                        Text("正在加载专辑…")
+        }
+    }
+
+    // 热门四家合并去重:按音源顺序,同名同歌手留靠前的
+    val hotTracks = remember(content, orderedSources) {
+        val seen = mutableSetOf<String>()
+        val merged = mutableListOf<Track>()
+        for (source in orderedSources) {
+            for (track in content[source]?.hot.orEmpty()) {
+                val key = NameMatch.norm(track.title) + "|" + NameMatch.norm(track.artist)
+                if (seen.add(key)) merged += track
+            }
+        }
+        merged
+    }
+    val albums = remember(content, orderedSources) {
+        val seen = mutableSetOf<String>()
+        val merged = mutableListOf<AlbumItem>()
+        for (source in orderedSources) {
+            for (album in content[source]?.albums.orEmpty()) {
+                val key = NameMatch.norm(album.title) + "|" + NameMatch.norm(album.artist)
+                if (seen.add(key)) merged += album
+            }
+        }
+        merged
+    }
+    val headerCover = coverUrl
+        ?: orderedSources.firstNotNullOfOrNull { content[it]?.hot?.firstOrNull()?.coverUrl }
+        ?: albums.firstOrNull()?.coverUrl
+        ?: localTracks.firstOrNull()?.coverUrl
+
+    Column(Modifier.fillMaxSize()) {
+        PageHeader(name) { vm.detail = null }
+        LazyColumn(Modifier.fillMaxSize()) {
+            item {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(Modifier.size(104.dp).clip(CircleShape)
+                        .shadow(8.dp, CircleShape)) {
+                        CoverImageUrl(headerCover, name, Modifier.fillMaxSize(), cornerDp = 52)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(name, fontWeight = FontWeight.Bold, fontSize = 22.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(8.dp))
+                    // 四音源状态:加载中/已找到/未找到/未配置
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (source in orderedSources) {
+                            val state = when {
+                                !configured(source) -> "未配置"
+                                source in loading -> "加载中"
+                                content[source]?.found == true -> "已找到"
+                                else -> "未找到"
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                SourceBadge(source, dim = state == "未配置" || state == "未找到")
+                                Text(state, fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        if (localTracks.isNotEmpty()) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                SourceBadge(Source.LOCAL)
+                                Text("${localTracks.size} 首", fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { if (hotTracks.isNotEmpty()) vm.engine.play(hotTracks, 0) },
+                            enabled = hotTracks.isNotEmpty(),
+                        ) { Text("▶ 播放热门") }
+                        OutlinedButton(onClick = { reloadTick++ }) { Text("↻ 刷新") }
                     }
                 }
-                albums!!.isEmpty() -> item { HintText("这位歌手在这里没有专辑。") }
-                else -> items(albums!!, key = { "artist-album-${it.id}" }) { a ->
-                    CloudRow(a.coverUrl, a.title,
-                        listOf(a.artist, a.year).filter { it.isNotBlank() }.joinToString(" · ")) {
-                        vm.detail = Detail.CloudAlbum(a)
+            }
+            if (localTracks.isNotEmpty()) {
+                item { SectionHeader("本地歌曲", "${localTracks.size} 首") }
+                itemsIndexed(localTracks, key = { i, t -> "artist-local-$i-${t.id}" }) { i, t ->
+                    TrackRow(vm, t, localTracks, i, showDownload = false)
+                }
+            }
+            if (hotTracks.isNotEmpty()) {
+                item {
+                    SectionHeader("热门歌曲", "四音源聚合 · 点歌播放原音源") {
+                        if (hotTracks.size > 10) {
+                            TextButton(onClick = { showAllHot = !showAllHot }) {
+                                Text(if (showAllHot) "收起" else "展开全部 ${hotTracks.size} 首")
+                            }
+                        }
                     }
+                }
+                val shown = if (showAllHot) hotTracks else hotTracks.take(10)
+                itemsIndexed(shown, key = { i, t -> "artist-hot-$i-${t.id}" }) { i, t ->
+                    TrackRow(vm, t, hotTracks, i, numberLabel = "${i + 1}")
+                }
+            }
+            if (albums.isNotEmpty()) {
+                item { SectionHeader("专辑", "${albums.size} 张 · 点进播放") }
+                item {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(albums, key = { "${it.source}-${it.id}-${it.title}" }) { album ->
+                            AlbumCard(album.coverUrl, album.title,
+                                "${album.artist} · ${album.source.label}") {
+                                vm.detail = Detail.CloudAlbum(album)
+                            }
+                        }
+                    }
+                }
+            }
+            // 相关歌单分行:一家一行
+            for (source in orderedSources) {
+                val playlists = content[source]?.playlists.orEmpty()
+                if (playlists.isNotEmpty()) {
+                    item(key = "artist-pl-head-$source") {
+                        SectionHeader("相关歌单", source.label)
+                    }
+                    item(key = "artist-pl-row-$source") {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            items(playlists, key = { "${it.source}-${it.id}" }) { playlist ->
+                                AlbumCard(playlist.coverUrl, playlist.title,
+                                    if (playlist.trackCount > 0) "${playlist.trackCount} 首"
+                                    else "歌单") {
+                                    vm.detail = Detail.CloudPlaylist(playlist)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (loading.isNotEmpty()) {
+                item {
+                    LoadingRow("正在加载" +
+                        loading.joinToString("/") { it.label } + "…")
+                }
+            } else if (hotTracks.isEmpty() && albums.isEmpty() && localTracks.isEmpty()) {
+                item {
+                    EmptyCard("四家音源都没找到「$name」",
+                        "检查各音源登录状态,或换个写法搜歌手名。", "重新加载") { reloadTick++ }
                 }
             }
             item { Spacer(Modifier.height(24.dp)) }
         }
+    }
+}
+
+/**
+ * 单个音源的歌手内容。Tidal/Deezer 走契约方法;
+ * 私人/Qobuz 没有专用接口,用搜索+现有专辑接口派生。
+ */
+private suspend fun loadArtistSource(
+    source: Source, name: String, artistId: String,
+): ArtistSourceContent = when (source) {
+    Source.TIDAL -> ArtistSourceContent(
+        hot = runCatching { TidalService.artistTopTracks(artistId, name) }
+            .getOrDefault(emptyList()),
+        albums = runCatching { TidalService.artistAlbums(artistId, name) }
+            .getOrDefault(emptyList()),
+        playlists = runCatching { TidalService.relatedPlaylists(name) }
+            .getOrDefault(emptyList()),
+    )
+    Source.DEEZER -> ArtistSourceContent(
+        hot = runCatching { DeezerService.artistTopTracks(artistId, name) }
+            .getOrDefault(emptyList()),
+        albums = runCatching { DeezerService.artistAlbums(artistId, name) }
+            .getOrDefault(emptyList()),
+        playlists = runCatching { DeezerService.relatedPlaylists(name) }
+            .getOrDefault(emptyList()),
+    )
+    Source.QOBUZ -> {
+        val search = runCatching { Qobuz.searchAll(name) }.getOrNull()
+        val hot = runCatching { Qobuz.searchTracks(name) }.getOrDefault(emptyList())
+            .filter { artistMatches(it.artist, name) }
+            .ifEmpty { search?.tracks.orEmpty() }
+        val albums = if (artistId.isNotBlank() && artistId != name) {
+            runCatching { Qobuz.artistAlbums(artistId) }.getOrDefault(emptyList())
+                .ifEmpty { search?.albums.orEmpty() }
+        } else search?.albums.orEmpty()
+        ArtistSourceContent(
+            hot = hot.take(30),
+            albums = albums.filter { artistMatches(it.artist, name) }
+                .ifEmpty { albums }.take(30),
+            playlists = search?.playlists.orEmpty().take(20),
+        )
+    }
+    Source.SUBSONIC -> {
+        val searched = runCatching { Subsonic.search(name) }.getOrDefault(emptyList())
+        val hot = searched.filter { artistMatches(it.artist, name) }.ifEmpty { searched }
+        val resolvedId = artistId.takeIf { it.isNotBlank() && it != name }
+            ?: runCatching { Subsonic.artists() }.getOrDefault(emptyList())
+                .firstOrNull { NameMatch.norm(it.name) == NameMatch.norm(name) }?.id
+        val albums = if (resolvedId != null) {
+            runCatching { Subsonic.artistAlbums(resolvedId) }.getOrDefault(emptyList())
+        } else emptyList()
+        ArtistSourceContent(
+            hot = hot.take(30),
+            albums = albums.ifEmpty {
+                hot.filter { it.albumId.orEmpty().isNotBlank() }
+                    .distinctBy { it.albumId }
+                    .map {
+                        AlbumItem(it.albumId.orEmpty(), it.displayAlbum, it.displayArtist,
+                            it.coverUrl, Source.SUBSONIC)
+                    }
+            }.take(30),
+            playlists = emptyList(),
+        )
+    }
+    Source.LOCAL -> ArtistSourceContent()
+}
+
+private fun artistMatches(artist: String, name: String): Boolean {
+    val a = NameMatch.norm(artist)
+    val n = NameMatch.norm(name)
+    return a.isNotEmpty() && n.isNotEmpty() && (a == n || a.contains(n) || n.contains(a))
+}
+
+// ---------------------------------------------------------------------- 收藏 / 自建歌单
+
+@Composable
+private fun FavoritesScreen(vm: AppVm) {
+    val favorites = UserLibrary.favorites
+    val tracks = remember(favorites) { favorites.map { it.toTrack() } }
+    Column(Modifier.fillMaxSize()) {
+        PageHeader("我的收藏") { vm.detail = null }
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = { if (tracks.isNotEmpty()) vm.engine.play(tracks, 0) },
+                enabled = tracks.isNotEmpty()) { Text("▶ 播放全部") }
+            Spacer(Modifier.width(10.dp))
+            Text("${tracks.size} 首 · 点歌播原音源", fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (tracks.isEmpty()) {
+            EmptyCard("还没有收藏", "歌曲行或播放页点 ♡ 就能收藏,收藏的歌在这里集中听。")
+        } else {
+            LazyColumn(Modifier.fillMaxSize()) {
+                itemsIndexed(tracks, key = { i, t -> "fav-$i-${favorites[i].id}" }) { i, t ->
+                    var menuOpen by remember(favorites[i].id) { mutableStateOf(false) }
+                    TrackRow(vm, t, tracks, i, numberLabel = "${i + 1}") {
+                        Box {
+                            IconButton(onClick = { menuOpen = true }) {
+                                Text("⋮", fontSize = 18.sp)
+                            }
+                            DropdownMenu(expanded = menuOpen,
+                                onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(text = { Text("上移") }, onClick = {
+                                    menuOpen = false; UserLibrary.moveFavorite(i, i - 1)
+                                })
+                                DropdownMenuItem(text = { Text("下移") }, onClick = {
+                                    menuOpen = false; UserLibrary.moveFavorite(i, i + 1)
+                                })
+                                DropdownMenuItem(
+                                    text = { Text("取消收藏", color = Color(0xFFDC2626)) },
+                                    onClick = {
+                                        menuOpen = false
+                                        UserLibrary.removeFavorite(favorites[i].id)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(24.dp)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UserPlaylistsScreen(vm: AppVm) {
+    var newName by remember { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<UserPlaylist?>(null) }
+    var deleteTarget by remember { mutableStateOf<UserPlaylist?>(null) }
+    Column(Modifier.fillMaxSize()) {
+        PageHeader("我的歌单") { vm.detail = null }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(newName, { newName = it }, Modifier.weight(1f),
+                label = { Text("新建歌单名") }, singleLine = true,
+                shape = RoundedCornerShape(12.dp))
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = {
+                    if (UserLibrary.createPlaylist(newName) != null) newName = ""
+                },
+                enabled = newName.isNotBlank(),
+            ) { Text("新建") }
+        }
+        if (UserLibrary.playlists.isEmpty()) {
+            EmptyCard("还没有自建歌单", "在上面建一张,或在歌曲行点 ＋☰ 把歌加进歌单。")
+        } else {
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(UserLibrary.playlists, key = { it.id }) { playlist ->
+                    var menuOpen by remember(playlist.id) { mutableStateOf(false) }
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable { vm.detail = Detail.UserPlaylistDetail(playlist.id) }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CoverImageUrl(playlist.coverUrl, playlist.name, Modifier.size(54.dp),
+                            cornerDp = 10)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(playlist.name, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${playlist.tracks.size} 首", fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Box {
+                            IconButton(onClick = { menuOpen = true }) {
+                                Text("⋮", fontSize = 18.sp)
+                            }
+                            DropdownMenu(expanded = menuOpen,
+                                onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(text = { Text("改名") }, onClick = {
+                                    menuOpen = false; renameTarget = playlist
+                                })
+                                DropdownMenuItem(
+                                    text = { Text("删除歌单", color = Color(0xFFDC2626)) },
+                                    onClick = { menuOpen = false; deleteTarget = playlist },
+                                )
+                            }
+                        }
+                        Text("›", fontSize = 20.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                item { Spacer(Modifier.height(24.dp)) }
+            }
+        }
+    }
+    renameTarget?.let { target ->
+        var text by remember(target.id) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("歌单改名") },
+            text = {
+                OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(),
+                    singleLine = true, shape = RoundedCornerShape(12.dp))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    UserLibrary.renamePlaylist(target.id, text)
+                    renameTarget = null
+                }, enabled = text.isNotBlank()) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+            },
+        )
+    }
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除歌单「${target.name}」？") },
+            text = { Text("只删歌单本身,里面的歌和收藏都不受影响。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    UserLibrary.deletePlaylist(target.id)
+                    deleteTarget = null
+                }) { Text("删除", color = Color(0xFFDC2626)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun UserPlaylistDetailScreen(vm: AppVm, playlistId: String) {
+    val playlist = UserLibrary.playlist(playlistId)
+    if (playlist == null) {
+        Column(Modifier.fillMaxSize()) {
+            PageHeader("歌单") { vm.detail = Detail.UserPlaylists }
+            EmptyCard("歌单不存在", "可能刚被删除了。", "回我的歌单") {
+                vm.detail = Detail.UserPlaylists
+            }
+        }
+        return
+    }
+    val tracks = remember(playlist) { playlist.tracks.map { it.toTrack() } }
+    var renameOpen by remember(playlistId) { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize()) {
+        PageHeader(playlist.name) { vm.detail = Detail.UserPlaylists }
+        Row(
+            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CoverImageUrl(playlist.coverUrl, playlist.name, Modifier.size(64.dp), cornerDp = 12)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(playlist.name, fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("${tracks.size} 首 · 点歌播原音源", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Row(
+            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Button(onClick = { if (tracks.isNotEmpty()) vm.engine.play(tracks, 0) },
+                enabled = tracks.isNotEmpty()) { Text("▶ 播放全部") }
+            OutlinedButton(onClick = { renameOpen = true }) { Text("改名") }
+        }
+        if (tracks.isEmpty()) {
+            EmptyCard("歌单是空的", "在歌曲行点 ＋☰,把歌加进「${playlist.name}」。")
+        } else {
+            LazyColumn(Modifier.fillMaxSize()) {
+                itemsIndexed(tracks, key = { i, _ -> "upl-$i-${playlist.tracks[i].id}" }) { i, t ->
+                    var menuOpen by remember(playlist.tracks[i].id) { mutableStateOf(false) }
+                    TrackRow(vm, t, tracks, i, numberLabel = "${i + 1}") {
+                        Box {
+                            IconButton(onClick = { menuOpen = true }) {
+                                Text("⋮", fontSize = 18.sp)
+                            }
+                            DropdownMenu(expanded = menuOpen,
+                                onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(text = { Text("上移") }, onClick = {
+                                    menuOpen = false
+                                    UserLibrary.moveInPlaylist(playlistId, i, i - 1)
+                                })
+                                DropdownMenuItem(text = { Text("下移") }, onClick = {
+                                    menuOpen = false
+                                    UserLibrary.moveInPlaylist(playlistId, i, i + 1)
+                                })
+                                DropdownMenuItem(
+                                    text = { Text("移出歌单", color = Color(0xFFDC2626)) },
+                                    onClick = {
+                                        menuOpen = false
+                                        UserLibrary.removeFromPlaylist(
+                                            playlistId, playlist.tracks[i].id)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(24.dp)) }
+            }
+        }
+    }
+    if (renameOpen) {
+        var text by remember(playlistId, playlist.name) { mutableStateOf(playlist.name) }
+        AlertDialog(
+            onDismissRequest = { renameOpen = false },
+            title = { Text("歌单改名") },
+            text = {
+                OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(),
+                    singleLine = true, shape = RoundedCornerShape(12.dp))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    UserLibrary.renamePlaylist(playlistId, text)
+                    renameOpen = false
+                }, enabled = text.isNotBlank()) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameOpen = false }) { Text("取消") }
+            },
+        )
     }
 }
 
@@ -1615,7 +2599,7 @@ private fun SubsonicLibraryScreen(vm: AppVm) {
                     else items(artists!!, key = { "sub-artist-${it.id}" }) { a ->
                         CloudRow(a.coverUrl, a.name,
                             if (a.albumCount > 0) "${a.albumCount} 张专辑" else "歌手", circle = true) {
-                            vm.detail = Detail.CloudArtist(a)
+                            vm.openArtist(a.name, a.coverUrl, a.source, a.id)
                         }
                     }
                 }
@@ -1660,6 +2644,7 @@ private fun NowPlayingScreen(vm: AppVm) {
     val playMode by engine.playMode.collectAsState()
     val status by engine.statusText.collectAsState()
     val cacheProgress by engine.cacheProgress.collectAsState()
+    val currentFormat by engine.currentFormat.collectAsState()
     var panel by remember { mutableStateOf(NowPanel.NONE) }
     var dragFraction by remember { mutableStateOf<Float?>(null) }
 
@@ -1712,13 +2697,29 @@ private fun NowPlayingScreen(vm: AppVm) {
                             overflow = TextOverflow.Ellipsis,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.height(10.dp))
+                        // 格式标签行:音源徽标 + 格式小胶囊(FLAC/24bit/192kHz/码率…)
+                        val formatTags = currentFormat?.tags.orEmpty()
+                            .ifEmpty { track.formatInfo?.tags.orEmpty() }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically) {
-                            if (track.quality.isNotBlank()) SmallChip(track.quality, Orange)
-                            SmallChip(track.source.label)
-                            Text(track.displayAlbum, fontSize = 12.sp, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            SourceBadge(track.source)
+                            formatTags.take(5).forEach { SmallChip(it, Orange) }
+                            if (formatTags.isEmpty() && track.quality.isNotBlank()) {
+                                SmallChip(track.quality, Orange)
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(track.displayAlbum, fontSize = 12.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(4.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TrackActionButtons(vm, track, big = true)
+                            TextButton(onClick = {
+                                vm.openArtist(track.displayArtist, track.coverUrl,
+                                    track.source, track.artistId.orEmpty())
+                                vm.showNowPlaying = false
+                            }) { Text("歌手页 ›") }
                         }
                     }
                     NowPanel.LYRICS -> LyricsPanel(vm, track, position)
@@ -1893,76 +2894,99 @@ private fun ProgressBar(
 
 @Composable
 private fun LyricsPanel(vm: AppVm, track: Track, positionMs: Long) {
-    var lines by remember(track.id) { mutableStateOf<List<LrcLine>?>(null) }
-    var plainText by remember(track.id) { mutableStateOf<String?>(null) }
-    LaunchedEffect(track.id) {
-        lines = null; plainText = null
-        val text = withContext(Dispatchers.IO) {
-            runCatching { Matcher.readLyrics(track) }.getOrNull()
-        } ?: runCatching {
-            when (track.source) {
-                Source.QOBUZ -> Qobuz.lyrics(track)
-                Source.SUBSONIC -> Subsonic.lyrics(track)
-                Source.LOCAL -> null
-            }
+    var result by remember(track.id) { mutableStateOf<LyricsResult?>(null) }
+    var loading by remember(track.id) { mutableStateOf(true) }
+    var reloadTick by remember(track.id) { mutableIntStateOf(0) }
+    LaunchedEffect(track.id, reloadTick) {
+        loading = true
+        // 自动补全:本地 → 缓存 → 原音源 → LRCLIB → 网易云 → QQ,同步优先
+        result = runCatching {
+            LyricsAuto.fetchWithSource(track, force = reloadTick > 0)
         }.getOrNull()
-        if (text.isNullOrBlank()) {
-            lines = emptyList()
-        } else {
-            val parsed = parseLrc(text)
-            if (parsed.isEmpty()) { plainText = text; lines = emptyList() }
-            else lines = parsed
-        }
+        loading = false
     }
-    when {
-        lines == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = Orange)
-        }
-        plainText != null -> LazyColumn(Modifier.fillMaxSize()) {
-            item {
-                Text(plainText!!, fontSize = 15.sp, lineHeight = 24.sp,
-                    modifier = Modifier.padding(8.dp))
-            }
-        }
-        lines!!.isEmpty() -> Column(
-            Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+    val text = result?.text
+    val lines = remember(text) { text?.let { parseLrc(it) }.orEmpty() }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("没有歌词", fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(6.dp))
-            Text("把同名 .lrc 文件和歌曲一起导入即可显示，或点首页 ✦ 补全。",
+            Text(
+                when {
+                    loading -> "正在补全歌词…"
+                    result == null -> "歌词来源:无"
+                    else -> "歌词来源:${result!!.source}" +
+                        if (result!!.synced) " · 同步" else " · 纯文本"
+                },
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center)
+                modifier = Modifier.weight(1f),
+            )
+            if (loading) {
+                CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp, color = Orange)
+            } else {
+                TextButton(onClick = {
+                    LyricsAuto.clearMiss(track)
+                    reloadTick++
+                }) { Text("↻ 重试补全", fontSize = 13.sp) }
+            }
         }
-        else -> {
-            val list = lines!!
-            val currentIdx = remember(positionMs, list) {
-                var idx = -1
-                for (i in list.indices) {
-                    if (list[i].timeMs <= positionMs) idx = i else break
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            when {
+                loading && result == null -> Box(
+                    Modifier.fillMaxSize(), contentAlignment = Alignment.Center,
+                ) { CircularProgressIndicator(color = Orange) }
+                text.isNullOrBlank() -> Column(
+                    Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text("没有找到歌词", fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text("已查原音源、LRCLIB、网易云、QQ 都没有。\n把同名 .lrc 和歌曲一起导入也能显示。",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center)
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = {
+                        LyricsAuto.clearMiss(track)
+                        reloadTick++
+                    }) { Text("重新补全") }
                 }
-                idx
-            }
-            val state = rememberLazyListState()
-            LaunchedEffect(currentIdx) {
-                if (currentIdx >= 0) {
-                    runCatching { state.animateScrollToItem(maxOf(0, currentIdx - 3)) }
+                lines.isEmpty() -> LazyColumn(Modifier.fillMaxSize()) {
+                    item {
+                        Text(text, fontSize = 15.sp, lineHeight = 24.sp,
+                            modifier = Modifier.padding(8.dp))
+                    }
                 }
-            }
-            LazyColumn(state = state, modifier = Modifier.fillMaxSize()) {
-                itemsIndexed(list, key = { i, l -> "lrc-$i-${l.timeMs}" }) { i, line ->
-                    val active = i == currentIdx
-                    Text(
-                        if (line.text.isBlank()) "♪" else line.text,
-                        fontSize = if (active) 18.sp else 15.sp,
-                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                        color = if (active) Orange
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
-                            .clickable { vm.engine.seekTo(line.timeMs) }
-                            .padding(vertical = 7.dp, horizontal = 12.dp),
-                    )
+                else -> {
+                    val currentIdx = remember(positionMs, lines) {
+                        var idx = -1
+                        for (i in lines.indices) {
+                            if (lines[i].timeMs <= positionMs) idx = i else break
+                        }
+                        idx
+                    }
+                    val state = rememberLazyListState()
+                    LaunchedEffect(currentIdx) {
+                        if (currentIdx >= 0) {
+                            runCatching { state.animateScrollToItem(maxOf(0, currentIdx - 3)) }
+                        }
+                    }
+                    LazyColumn(state = state, modifier = Modifier.fillMaxSize()) {
+                        itemsIndexed(lines, key = { i, l -> "lrc-$i-${l.timeMs}" }) { i, line ->
+                            val active = i == currentIdx
+                            Text(
+                                if (line.text.isBlank()) "♪" else line.text,
+                                fontSize = if (active) 18.sp else 15.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                color = if (active) Orange
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable { vm.engine.seekTo(line.timeMs) }
+                                    .padding(vertical = 7.dp, horizontal = 12.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2112,6 +3136,9 @@ private fun SettingsScreen(vm: AppVm) {
     var subUser by remember { mutableStateOf(Subsonic.username) }
     var subPass by remember { mutableStateOf("") }
     var subTesting by remember { mutableStateOf(false) }
+    var deezerArl by remember { mutableStateOf("") }
+    var showTidalLogin by remember { mutableStateOf(false) }
+    var showLog by remember { mutableStateOf(false) }
 
     LaunchedEffect(cacheTick) {
         cacheBytes = withContext(Dispatchers.IO) {
@@ -2122,7 +3149,7 @@ private fun SettingsScreen(vm: AppVm) {
     Column(Modifier.fillMaxSize()) {
         PageHeader("设置") { vm.showSettings = false }
         LazyColumn(Modifier.fillMaxSize()) {
-            item { SectionHeader("音源优先级", "在线音源只有私人服务器和 Qobuz。搜索分区、榜单点歌、播不了换源都按这个顺序排，本地始终第一。") }
+            item { SectionHeader("音源优先级", "私人服务器与 Qobuz 谁排前面。搜索分区、歌手页热门、播不了换源都按这个顺序,其后 Tidal、Deezer,本地始终第一。") }
             item {
                 SettingsCard {
                     StreamModeRow("私人服务器优先",
@@ -2139,7 +3166,7 @@ private fun SettingsScreen(vm: AppVm) {
                 }
             }
 
-            item { SectionHeader("边听模式", "点播在线歌曲时怎么存。切换后对之后点播的歌生效；手动点下载的歌始终下载进音乐库。") }
+            item { SectionHeader("边听模式", "默认边听边缓存。点播在线歌曲时怎么存,切换后对之后点播的歌生效;手动点下载的歌始终下载进音乐库。") }
             item {
                 SettingsCard {
                     StreamModeRow("边听边下载",
@@ -2193,8 +3220,10 @@ private fun SettingsScreen(vm: AppVm) {
                                 }) { Text("浏览服务器曲库") }
                                 OutlinedButton(onClick = {
                                     Subsonic.clear()
-                                    vm.subsonicConfigured = false
+                                    vm.refreshConfiguredFlags()
                                     vm.message = "已断开私人服务器"
+                                    vm.loadDiscover(force = true)
+                                    vm.checkAccounts()
                                 }) { Text("断开") }
                             }
                             Spacer(Modifier.height(14.dp))
@@ -2219,8 +3248,10 @@ private fun SettingsScreen(vm: AppVm) {
                                     val r = Subsonic.testAndSave(subUrl.trim(), subUser.trim(), subPass)
                                     subTesting = false
                                     r.onSuccess {
-                                        vm.subsonicConfigured = true
+                                        vm.refreshConfiguredFlags()
                                         vm.message = "私人服务器连接成功"
+                                        vm.loadDiscover(force = true)
+                                        vm.checkAccounts()
                                     }.onFailure {
                                         vm.message = "连接失败：${it.message ?: "检查地址账号密码"}"
                                     }
@@ -2229,6 +3260,174 @@ private fun SettingsScreen(vm: AppVm) {
                             enabled = !subTesting && subUrl.isNotBlank() && subUser.isNotBlank(),
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text(if (subTesting) "测试中…" else "测试连接并保存") }
+                    }
+                }
+            }
+
+            item { SectionHeader("账号自检", "启动时自动检测四家账号,徽标显示状态;过期就重新登录。") }
+            item {
+                SettingsCard {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        for (source in listOf(Source.SUBSONIC, Source.QOBUZ,
+                            Source.TIDAL, Source.DEEZER)) {
+                            val status = vm.accountStatus(source)
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                SourceBadge(source)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(accountStateLabel(status), fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = accountStateColor(status))
+                                    val detail = status?.detail.orEmpty()
+                                    if (detail.isNotBlank()) {
+                                        Text(detail, fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Button(onClick = { vm.checkAccounts() },
+                                enabled = !vm.checkingAccounts) {
+                                Text(if (vm.checkingAccounts) "检测中…" else "重新自检")
+                            }
+                            if (vm.checkingAccounts) {
+                                Spacer(Modifier.width(10.dp))
+                                CircularProgressIndicator(Modifier.size(16.dp),
+                                    strokeWidth = 2.dp, color = Orange)
+                            }
+                        }
+                    }
+                }
+            }
+
+            item { SectionHeader("Tidal", "用你自己的 Tidal 账号 PKCE 登录,登录后搜索/发现/歌手页多一个 Tidal 分区。") }
+            item {
+                SettingsCard {
+                    Column(Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            SourceBadge(Source.TIDAL)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                if (vm.tidalConfigured) "已登录" else "未登录",
+                                fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                                color = if (vm.tidalConfigured) Orange
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            accountBadge(vm, Source.TIDAL)
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { showTidalLogin = true }) {
+                                Text(if (vm.tidalConfigured) "重新登录" else "登录 Tidal")
+                            }
+                            if (vm.tidalConfigured) {
+                                OutlinedButton(onClick = {
+                                    scope.launch {
+                                        val msg = runCatching { TidalService.testConnection() }
+                                            .getOrDefault("Tidal 连接测试失败")
+                                        vm.message = msg
+                                        vm.checkAccounts()
+                                    }
+                                }) { Text("测试连接") }
+                                OutlinedButton(onClick = {
+                                    runCatching { TidalService.clear() }
+                                    vm.refreshConfiguredFlags()
+                                    vm.message = "已退出 Tidal"
+                                    vm.loadDiscover(force = true)
+                                    vm.checkAccounts()
+                                }) { Text("退出") }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text("点登录会在应用内打开 Tidal 官方登录页,登完自动回来,不用填 token。",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+
+            item { SectionHeader("Deezer", "填你自己 Deezer 账号的 ARL,填后搜索/发现/歌手页多一个 Deezer 分区。") }
+            item {
+                SettingsCard {
+                    Column(Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            SourceBadge(Source.DEEZER)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                if (vm.deezerConfigured) "已配置 ARL" else "未配置",
+                                fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                                color = if (vm.deezerConfigured) Orange
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            accountBadge(vm, Source.DEEZER)
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedTextField(deezerArl, { deezerArl = it },
+                            Modifier.fillMaxWidth(), label = { Text("ARL") },
+                            singleLine = true, shape = RoundedCornerShape(12.dp),
+                            visualTransformation = PasswordVisualTransformation())
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = {
+                                    runCatching { DeezerService.saveArl(deezerArl.trim()) }
+                                    deezerArl = ""
+                                    vm.refreshConfiguredFlags()
+                                    vm.message = "Deezer ARL 已保存"
+                                    vm.loadDiscover(force = true)
+                                    scope.launch {
+                                        val msg = runCatching { DeezerService.testConnection() }
+                                            .getOrDefault("Deezer 连接测试失败")
+                                        vm.message = msg
+                                        vm.checkAccounts()
+                                    }
+                                },
+                                enabled = deezerArl.isNotBlank(),
+                            ) { Text("保存并测试") }
+                            if (vm.deezerConfigured) {
+                                OutlinedButton(onClick = {
+                                    scope.launch {
+                                        val msg = runCatching { DeezerService.testConnection() }
+                                            .getOrDefault("Deezer 连接测试失败")
+                                        vm.message = msg
+                                        vm.checkAccounts()
+                                    }
+                                }) { Text("测试连接") }
+                                OutlinedButton(onClick = {
+                                    runCatching { DeezerService.clear() }
+                                    vm.refreshConfiguredFlags()
+                                    vm.message = "已清除 Deezer ARL"
+                                    vm.loadDiscover(force = true)
+                                    vm.checkAccounts()
+                                }) { Text("清除") }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text("浏览器登录 deezer.com 后,开发者工具 → Storage/Application → Cookie 里找 arl 的值粘进来。只存在你自己手机上,别发给别人。",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+
+            item { SectionHeader("日志", "播不了/登录失败时看这里,可以复制发出来排查。") }
+            item {
+                SettingsCard {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { showLog = true }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("查看运行日志", Modifier.weight(1f), fontSize = 15.sp)
+                        Text("›", fontSize = 20.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -2272,7 +3471,8 @@ private fun SettingsScreen(vm: AppVm) {
                         }
                         if (vm.qobuzLoggedIn) {
                             TextButton(onClick = {
-                                Qobuz.logout(); vm.qobuzLoggedIn = false
+                                Qobuz.logout(); vm.refreshConfiguredFlags()
+                                vm.loadDiscover(force = true); vm.checkAccounts()
                             }) { Text("退出") }
                         } else {
                             TextButton(onClick = {
@@ -2295,12 +3495,18 @@ private fun SettingsScreen(vm: AppVm) {
             }
 
             item {
-                HintText("无损播放器 · 本地 FLAC 24/192 直播，在线音源私人服务器与 Qobuz 按优先级自动换源。")
+                HintText("无损播放器 · 本地 FLAC 24/192 直播,在线音源私人服务器、Qobuz、Tidal、Deezer 按优先级自动换源。")
                 Spacer(Modifier.height(28.dp))
             }
         }
     }
 
+    if (showTidalLogin) {
+        TidalLoginDialog(vm) { showTidalLogin = false }
+    }
+    if (showLog) {
+        LogDialog(vm) { showLog = false }
+    }
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
@@ -2351,4 +3557,177 @@ private fun StreamModeRow(title: String, detail: String, selected: Boolean, onCl
         }
         RadioButton(selected = selected, onClick = onClick)
     }
+}
+
+// ---------------------------------------------------------------------- 账号徽标 / Tidal 登录 / 日志
+
+private fun accountStateLabel(status: AccountStatus?): String =
+    status?.badgeText ?: "未检测"
+
+@Composable
+private fun accountStateColor(status: AccountStatus?): Color =
+    when (accountStateLabel(status)) {
+        "正常" -> Color(0xFF16A34A)
+        "已过期" -> Color(0xFFDC2626)
+        "检测中", "待确认" -> Orange
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+@Composable
+private fun accountBadge(vm: AppVm, source: Source) {
+    val status = vm.accountStatus(source)
+    if (status == null && !vm.checkingAccounts) return
+    val label = if (vm.checkingAccounts && status == null) "检测中"
+    else accountStateLabel(status)
+    val color = accountStateColor(status)
+    Surface(color = color.copy(alpha = 0.13f), shape = RoundedCornerShape(50)) {
+        Text(label, fontSize = 11.sp, color = color, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
+    }
+}
+
+/**
+ * Tidal PKCE 登录:WebView 打开 authorizeUrl,拦截 redirect
+ * (tidal.com/android/login/auth?code=…)拿 code 调 exchangeCode。
+ */
+@Composable
+private fun TidalLoginDialog(vm: AppVm, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var exchanging by remember { mutableStateOf(false) }
+    var handled by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { if (!exchanging) onDismiss() },
+        title = { Text("登录 Tidal") },
+        text = {
+            Column {
+                if (exchanging) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(17.dp),
+                            strokeWidth = 2.dp, color = Orange)
+                        Spacer(Modifier.width(10.dp))
+                        Text("登录成功,正在换取凭证…", fontSize = 14.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+                AndroidView(
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?, request: android.webkit.WebResourceRequest?,
+                                ): Boolean {
+                                    val url = request?.url?.toString().orEmpty()
+                                    return handleTidalRedirect(url)
+                                }
+
+                                @Deprecated("旧版回调")
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?, url: String?,
+                                ): Boolean = handleTidalRedirect(url.orEmpty())
+
+                                private fun handleTidalRedirect(url: String): Boolean {
+                                    val uri = runCatching { Uri.parse(url) }.getOrNull()
+                                        ?: return false
+                                    val isRedirect = uri.host?.contains("tidal.com") == true &&
+                                        uri.path?.contains("login/auth") == true
+                                    val code = uri.getQueryParameter("code")
+                                    if (!isRedirect && code.isNullOrBlank()) return false
+                                    if (code.isNullOrBlank()) {
+                                        if (isRedirect) {
+                                            runCatching {
+                                                AppLog.log("Tidal", "redirect 里没有 code")
+                                            }
+                                            vm.message = "Tidal 登录没拿到 code,重试一次"
+                                            onDismiss()
+                                            return true
+                                        }
+                                        return false
+                                    }
+                                    if (handled) return true
+                                    handled = true
+                                    exchanging = true
+                                    scope.launch {
+                                        val ok = runCatching {
+                                            TidalService.exchangeCode(code)
+                                        }.getOrDefault(false)
+                                        exchanging = false
+                                        vm.refreshConfiguredFlags()
+                                        vm.message = if (ok) "Tidal 登录成功"
+                                        else "Tidal 登录失败,重试一次"
+                                        if (ok) {
+                                            vm.loadDiscover(force = true)
+                                            vm.checkAccounts()
+                                        }
+                                        onDismiss()
+                                    }
+                                    return true
+                                }
+                            }
+                            val url = runCatching { TidalService.authorizeUrl() }
+                                .getOrDefault("")
+                            if (url.isNotBlank()) loadUrl(url)
+                            else vm.message = "Tidal 登录地址生成失败"
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(480.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, enabled = !exchanging) { Text("取消") }
+        },
+    )
+}
+
+@Composable
+private fun LogDialog(vm: AppVm, onDismiss: () -> Unit) {
+    var tick by remember { mutableIntStateOf(0) }
+    val lines = remember(tick) {
+        runCatching { AppLog.lines() }.getOrDefault(emptyList())
+    }
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("运行日志") },
+        text = {
+            Column {
+                if (lines.isEmpty()) {
+                    Text("暂无日志。", fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    val state = rememberLazyListState()
+                    LaunchedEffect(lines.size) {
+                        runCatching { state.scrollToItem(lines.lastIndex) }
+                    }
+                    LazyColumn(state = state, modifier = Modifier.height(420.dp)) {
+                        itemsIndexed(lines, key = { i, _ -> "log-$i" }) { _, line ->
+                            Text(line, fontSize = 11.sp, lineHeight = 15.sp,
+                                modifier = Modifier.padding(vertical = 1.dp))
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { tick++ }) { Text("刷新") }
+                    OutlinedButton(onClick = {
+                        runCatching {
+                            val clipboard = context.getSystemService(
+                                Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(
+                                ClipData.newPlainText("log", lines.joinToString("\n")))
+                        }
+                        vm.message = "日志已复制"
+                    }) { Text("复制全部") }
+                    OutlinedButton(onClick = {
+                        runCatching { AppLog.clear() }
+                        tick++
+                        vm.message = "日志已清空"
+                    }) { Text("清空", color = Color(0xFFDC2626)) }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+    )
 }
