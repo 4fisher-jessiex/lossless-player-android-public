@@ -41,7 +41,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.invokeOnCancellation
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1235,7 +1234,7 @@ class PlayerEngine(context: Context) {
         withContext(Dispatchers.IO) {
             val registry = CallRegistry()
             val job = currentCoroutineContext()[Job]
-            val cancelHandle = job?.invokeOnCancellation { registry.cancelAll() }
+            val cancelHandle = job?.invokeOnCompletion(onCancelling = true) { cause -> if (cause is CancellationException) registry.cancelAll() }
             val part = active.feed.partFile
             try {
                 active.destDir.mkdirs()
