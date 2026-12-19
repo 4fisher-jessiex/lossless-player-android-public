@@ -4,103 +4,284 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 
 /**
- * 发现板块:只保留 Qobuz 官方推荐(新专辑/热门/编辑歌单)+ QQ 音乐榜单,
- * 同 iOS DiscoverView.swift。QQ 只是榜单列表,不做音源:榜单歌一律
- * preferQobuz=true、source=QOBUZ、sourceId 留空,点播按音源优先级
- * 先去私人服务器或 Qobuz 按歌名+歌手匹配,匹配不到再换另一家。
- * 各板块并发加载,哪个先回来哪个先回调 onSection(在调用方协程的调度器上回调,
- * UI 可直接改状态);接口挂了的板块静默不回调。
+ * 发现板块(移植 iOS DiscoverView.swift):只留四个音源的官方推荐——
+ * 中文板块在前(私人华语专辑、Qobuz/Tidal/Deezer 华语歌单),
+ * 后面是四家官方推荐(私人最新/随机、Qobuz 新专辑/热门/编辑精选、
+ * Tidal 官方歌单、Deezer 热门单曲/歌单)。不再有 QQ 榜单。
+ * 点歌/点专辑/点歌单走各自原音源。
+ *
+ * Qobuz/私人服务器没有现成的华语/歌手接口,这里用现有 API 派生:
+ * Qobuz 华语歌单 = 华语关键词搜歌单筛中文标题;私人华语专辑 =
+ * 专辑列表筛中文标题/歌手。Tidal/Deezer 走服务契约方法。
+ * 板块并发加载,哪个先回来哪个先回调;失败/为空不回调,
+ * 调用方保留旧内容(刷新失败板块不消失)。
  */
+data class DiscoverBlock(
+    val key: String,
+    val title: String,
+    val subtitle: String,
+    val albums: List<AlbumItem> = emptyList(),
+    val playlists: List<PlaylistItem> = emptyList(),
+    val tracks: List<Track> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = albums.isEmpty() && playlists.isEmpty() && tracks.isEmpty()
+}
+
+/** 专辑栏/歌手栏的一个来源板块 */
+data class ArtistBlock(
+    val key: String,
+    val title: String,
+    val subtitle: String,
+    val artists: List<ArtistItem> = emptyList(),
+)
+
 object Discover {
 
-    suspend fun load(onSection: (DiscoverSection) -> Unit) = coroutineScope {
-        val jobs = listOf<suspend () -> DiscoverSection?>(
-            {
-                DiscoverSection("新专辑", "Qobuz 官方推荐",
-                    albums = Qobuz.featuredNewAlbums())
-            },
-            {
-                DiscoverSection("热门专辑", "Qobuz 大家都在听",
-                    albums = Qobuz.featuredHotAlbums())
-            },
-            {
-                DiscoverSection("编辑精选歌单", "Qobuz 官方推荐",
-                    playlists = Qobuz.featuredPlaylists())
-            },
-            { DiscoverSection("热歌榜", "QQ 音乐 · 点歌走私人服务器/Qobuz", tracks = qq("26")) },
-            { DiscoverSection("新歌榜", "QQ 音乐 · 点歌走私人服务器/Qobuz", tracks = qq("27")) },
-        )
-        for (job in jobs) {
+    /** 板块顺序:中文在前,官方推荐在后。UI 按这个顺序排,后到的不乱序。 */
+    val sectionOrder: List<String> = listOf(
+        "cn-private", "cn-qobuz", "cn-tidal", "cn-deezer",
+        "private-newest", "private-random",
+        "qobuz-new", "qobuz-hot", "qobuz-editor",
+        "tidal-featured", "deezer-chart", "deezer-playlists",
+    )
+
+    private val loaders: Map<String, suspend () -> DiscoverBlock> = mapOf(
+        "cn-private" to {
+            DiscoverBlock("cn-private", "华语专辑", "私人服务器 · 中文推荐",
+                albums = privateChineseAlbums())
+        },
+        "cn-qobuz" to {
+            DiscoverBlock("cn-qobuz", "华语歌单", "Qobuz · 中文推荐",
+                playlists = qobuzChinesePlaylists())
+        },
+        "cn-tidal" to {
+            DiscoverBlock("cn-tidal", "华语歌单", "Tidal · 中文推荐",
+                playlists = if (tidalConfigured()) {
+                    runCatching { TidalService.chinesePlaylists() }.getOrDefault(emptyList())
+                } else emptyList())
+        },
+        "cn-deezer" to {
+            DiscoverBlock("cn-deezer", "华语歌单", "Deezer · 中文推荐",
+                playlists = runCatching { DeezerService.chinesePlaylists() }
+                    .getOrDefault(emptyList()))
+        },
+        "private-newest" to {
+            DiscoverBlock("private-newest", "最新入库", "私人服务器",
+                albums = privateAlbums("newest"))
+        },
+        "private-random" to {
+            DiscoverBlock("private-random", "随机专辑", "私人服务器",
+                albums = privateAlbums("random"))
+        },
+        "qobuz-new" to {
+            DiscoverBlock("qobuz-new", "新专辑", "Qobuz 官方推荐",
+                albums = if (Qobuz.isLoggedIn) {
+                    runCatching { Qobuz.featuredNewAlbums() }.getOrDefault(emptyList())
+                } else emptyList())
+        },
+        "qobuz-hot" to {
+            DiscoverBlock("qobuz-hot", "热门专辑", "Qobuz 大家都在听",
+                albums = if (Qobuz.isLoggedIn) {
+                    runCatching { Qobuz.featuredHotAlbums() }.getOrDefault(emptyList())
+                } else emptyList())
+        },
+        "qobuz-editor" to {
+            DiscoverBlock("qobuz-editor", "编辑精选歌单", "Qobuz 官方推荐",
+                playlists = if (Qobuz.isLoggedIn) {
+                    runCatching { Qobuz.featuredPlaylists() }.getOrDefault(emptyList())
+                } else emptyList())
+        },
+        "tidal-featured" to {
+            DiscoverBlock("tidal-featured", "官方歌单", "Tidal 官方推荐",
+                playlists = if (tidalConfigured()) {
+                    runCatching { TidalService.featuredPlaylists() }.getOrDefault(emptyList())
+                } else emptyList())
+        },
+        "deezer-chart" to {
+            DiscoverBlock("deezer-chart", "热门单曲", "Deezer 官方榜单",
+                tracks = runCatching { DeezerService.chartTracks() }.getOrDefault(emptyList()))
+        },
+        "deezer-playlists" to {
+            DiscoverBlock("deezer-playlists", "热门歌单", "Deezer 官方榜单",
+                playlists = runCatching { DeezerService.chartPlaylists() }
+                    .getOrDefault(emptyList()))
+        },
+    )
+
+    /** 并发加载全部板块,逐个回调(在调用方调度器上,UI 可直接改状态) */
+    suspend fun loadAll(onBlock: (DiscoverBlock) -> Unit) = coroutineScope {
+        for (key in sectionOrder) {
             launch {
-                val section = withContext(Dispatchers.IO) {
-                    runCatching { job() }.getOrNull()
-                } ?: return@launch
-                if (section.albums.isNotEmpty() || section.playlists.isNotEmpty()
-                    || section.tracks.isNotEmpty()
-                ) {
-                    // 回调改 UI 状态,异常不能冒泡成闪退
-                    runCatching { onSection(section) }
-                }
+                val block = loadSection(key) ?: return@launch
+                runCatching { onBlock(block) }
             }
         }
     }
 
-    // MARK: - QQ 榜单接口(非官方,失败返回空静默隐藏;只取列表,不取播放地址)
+    /** 单个板块加载/刷新;为空或失败返回 null,调用方保留旧内容 */
+    suspend fun loadSection(key: String): DiscoverBlock? {
+        val loader = loaders[key] ?: return null
+        val block = withContext(Dispatchers.IO) {
+            runCatching { loader() }.getOrNull()
+        } ?: return null
+        return block.takeIf { !it.isEmpty }
+    }
 
-    private const val BROWSER_UA =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) " +
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-
-    private suspend fun fetchJson(url: String, referer: String): JSONObject? =
-        Net.getJson(url, mapOf("User-Agent" to BROWSER_UA, "Referer" to referer))
-
-    /** QQ 音乐榜单:26 热歌榜 / 27 新歌榜 */
-    private suspend fun qq(topId: String): List<Track> {
-        val url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg" +
-            "?topid=$topId&format=json&inCharset=utf-8&outCharset=utf-8" +
-            "&notice=0&platform=h5&needNewCode=1&tpl=3&page=detail&type=top"
-        val dict = fetchJson(url, "https://y.qq.com/") ?: return emptyList()
-        val songlist = dict.optJSONArray("songlist") ?: return emptyList()
-        return songlist.dObjects().mapNotNull { entry ->
-            val data = entry.optJSONObject("data") ?: return@mapNotNull null
-            val title = data.dStr("songname") ?: return@mapNotNull null
-            val artist = data.optJSONArray("singer")?.dObjects()
-                ?.mapNotNull { it.dStr("name") }?.joinToString(" / ").orEmpty()
-            val albummid = data.dStr("albummid")
-            Track(
-                title = title,
-                artist = artist.ifEmpty { "未知歌手" },
-                album = data.dStr("albumname") ?: "未知专辑",
-                durationSec = data.dDouble("interval").toInt(),
-                // QQ 只作榜单出处,不做音源:sourceId 留空,点播按优先级匹配
-                source = Source.QOBUZ,
-                sourceId = "",
-                coverUrl = albummid?.let {
-                    "https://y.gtimg.cn/music/photo_new/T002R300x300M000$it.jpg"
-                },
-                quality = "按音源优先级找歌",
-                preferQobuz = true,
+    /** 兼容旧调用:映射成 Models 的 DiscoverSection */
+    suspend fun load(onSection: (DiscoverSection) -> Unit) {
+        loadAll { block ->
+            onSection(
+                DiscoverSection(block.title, block.subtitle,
+                    block.albums, block.playlists, block.tracks)
             )
         }
     }
-}
 
-// org.json 小工具(文件私有)
-private fun JSONObject.dStr(key: String): String? {
-    if (!has(key) || isNull(key)) return null
-    val s = opt(key)?.toString() ?: return null
-    return s.takeIf { it.isNotEmpty() }
-}
+    // MARK: 专辑栏(本地之外:私人推荐/Qobuz 新热门/Tidal 推荐/Deezer 热门)
 
-private fun JSONObject.dDouble(key: String): Double = when (val v = opt(key)) {
-    is Number -> v.toDouble()
-    is String -> v.toDoubleOrNull() ?: 0.0
-    else -> 0.0
-}
+    suspend fun loadAlbumBrowse(onBlock: (DiscoverBlock) -> Unit) = coroutineScope {
+        val jobs: List<suspend () -> DiscoverBlock> = listOf(
+            {
+                DiscoverBlock("albums-private", "推荐专辑", "私人服务器 · 最新/随机",
+                    albums = (privateAlbums("newest") + privateAlbums("random"))
+                        .distinctBy { it.id }.take(24))
+            },
+            {
+                DiscoverBlock("albums-qobuz-new", "新专辑", "Qobuz 官方推荐",
+                    albums = if (Qobuz.isLoggedIn) {
+                        runCatching { Qobuz.featuredNewAlbums() }.getOrDefault(emptyList())
+                    } else emptyList())
+            },
+            {
+                DiscoverBlock("albums-qobuz-hot", "热门专辑", "Qobuz 大家都在听",
+                    albums = if (Qobuz.isLoggedIn) {
+                        runCatching { Qobuz.featuredHotAlbums() }.getOrDefault(emptyList())
+                    } else emptyList())
+            },
+            {
+                DiscoverBlock("albums-tidal", "推荐专辑", "Tidal 官方推荐",
+                    albums = if (tidalConfigured()) {
+                        runCatching { TidalService.recommendedAlbums() }
+                            .getOrDefault(emptyList())
+                    } else emptyList())
+            },
+            {
+                DiscoverBlock("albums-deezer", "热门专辑", "Deezer 官方榜单",
+                    albums = runCatching { DeezerService.hotAlbums() }
+                        .getOrDefault(emptyList()))
+            },
+        )
+        for (job in jobs) {
+            launch {
+                val block = withContext(Dispatchers.IO) {
+                    runCatching { job() }.getOrNull()
+                } ?: return@launch
+                if (!block.isEmpty) runCatching { onBlock(block) }
+            }
+        }
+    }
 
-private fun JSONArray.dObjects(): List<JSONObject> =
-    (0 until length()).mapNotNull { optJSONObject(it) }
+    // MARK: 歌手栏(本地之外:私人/Qobuz 热门/Tidal 热门/Deezer 热门)
+
+    suspend fun loadArtistBrowse(onBlock: (ArtistBlock) -> Unit) = coroutineScope {
+        val jobs: List<suspend () -> ArtistBlock> = listOf(
+            {
+                ArtistBlock("artists-private", "歌手", "私人服务器",
+                    artists = privateHotArtists())
+            },
+            {
+                ArtistBlock("artists-qobuz", "热门歌手", "Qobuz",
+                    artists = qobuzHotArtists())
+            },
+            {
+                ArtistBlock("artists-tidal", "热门歌手", "Tidal",
+                    artists = if (tidalConfigured()) {
+                        runCatching { TidalService.hotArtists() }.getOrDefault(emptyList())
+                    } else emptyList())
+            },
+            {
+                ArtistBlock("artists-deezer", "热门歌手", "Deezer 官方榜单",
+                    artists = runCatching { DeezerService.hotArtists() }
+                        .getOrDefault(emptyList()))
+            },
+        )
+        for (job in jobs) {
+            launch {
+                val block = withContext(Dispatchers.IO) {
+                    runCatching { job() }.getOrNull()
+                } ?: return@launch
+                if (block.artists.isNotEmpty()) runCatching { onBlock(block) }
+            }
+        }
+    }
+
+    // MARK: 现有 API 派生(Qobuz/私人没有专用接口的部分)
+
+    private fun tidalConfigured(): Boolean =
+        runCatching { TidalService.isConfigured }.getOrDefault(false)
+
+    private suspend fun privateAlbums(type: String): List<AlbumItem> {
+        if (!Subsonic.isConfigured) return emptyList()
+        return runCatching { Subsonic.albums(type) }.getOrDefault(emptyList()).take(24)
+    }
+
+    /** 私人华语专辑:全专辑里筛中文标题/歌手;筛不到再按华语关键词搜歌派生专辑 */
+    private suspend fun privateChineseAlbums(): List<AlbumItem> {
+        if (!Subsonic.isConfigured) return emptyList()
+        val all = runCatching { Subsonic.albums("alphabeticalByName") }
+            .getOrDefault(emptyList())
+        val chinese = all.filter { hasCjk(it.title) || hasCjk(it.artist) }
+        if (chinese.isNotEmpty()) return chinese.take(24)
+        val tracks = runCatching { Subsonic.search("华语") }.getOrDefault(emptyList())
+        return tracks.filter { it.albumId.orEmpty().isNotBlank() }
+            .distinctBy { it.albumId }
+            .map {
+                AlbumItem(it.albumId.orEmpty(), it.displayAlbum, it.displayArtist,
+                    it.coverUrl, Source.SUBSONIC)
+            }.take(24)
+    }
+
+    /** Qobuz 华语歌单:华语关键词搜歌单,筛中文/华语标题,去重 */
+    private suspend fun qobuzChinesePlaylists(): List<PlaylistItem> {
+        if (!Qobuz.isLoggedIn) return emptyList()
+        val found = mutableListOf<PlaylistItem>()
+        for (keyword in listOf("华语流行", "国语", "中文歌单", "Mandopop")) {
+            val playlists = runCatching { Qobuz.searchAll(keyword).playlists }
+                .getOrDefault(emptyList())
+            found += playlists.filter { isChinesePlaylistTitle(it.title) }
+            if (found.distinctBy { it.id }.size >= 12) break
+        }
+        return found.distinctBy { it.id }.take(24)
+    }
+
+    /** 私人歌手:按专辑数排,多的在前 */
+    private suspend fun privateHotArtists(): List<ArtistItem> {
+        if (!Subsonic.isConfigured) return emptyList()
+        return runCatching { Subsonic.artists() }.getOrDefault(emptyList())
+            .sortedByDescending { it.albumCount }.take(30)
+    }
+
+    /** Qobuz 热门歌手:热门+新专辑的歌手去重(无歌手 id 时用名字,歌手页按名查) */
+    private suspend fun qobuzHotArtists(): List<ArtistItem> {
+        if (!Qobuz.isLoggedIn) return emptyList()
+        val albums = runCatching { Qobuz.featuredHotAlbums() }.getOrDefault(emptyList()) +
+            runCatching { Qobuz.featuredNewAlbums() }.getOrDefault(emptyList())
+        return albums.filter { it.artist.isNotBlank() && it.artist != "未知歌手" }
+            .distinctBy { NameMatch.norm(it.artist) }
+            .map { ArtistItem(it.artist, it.artist, it.coverUrl, Source.QOBUZ) }
+            .take(30)
+    }
+
+    private fun hasCjk(text: String): Boolean =
+        text.any { it in '一'..'鿿' }
+
+    private fun isChinesePlaylistTitle(title: String): Boolean {
+        if (hasCjk(title)) return true
+        val lower = title.lowercase()
+        return listOf("mandopop", "chinese", "taiwan", "hong kong", "cantopop")
+            .any { it in lower }
+    }
+}
