@@ -1234,7 +1234,7 @@ class PlayerEngine(context: Context) {
         withContext(Dispatchers.IO) {
             val registry = CallRegistry()
             val job = currentCoroutineContext()[Job]
-            val cancelHandle = job?.invokeOnCompletion(onCancelling = true) { cause -> if (cause is CancellationException) registry.cancelAll() }
+            val cancelHandle = job?.invokeOnCompletion { cause -> if (cause is CancellationException) registry.cancelAll() }
             val part = active.feed.partFile
             try {
                 active.destDir.mkdirs()
