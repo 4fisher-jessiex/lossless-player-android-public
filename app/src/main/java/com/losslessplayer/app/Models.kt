@@ -1,11 +1,64 @@
 package com.losslessplayer.app
 
 enum class Source(val label: String) {
-LOCAL("本地"), QOBUZ("Qobuz"), SUBSONIC("私人服务器");
+LOCAL("本地"), QOBUZ("Qobuz"), SUBSONIC("私人服务器"),
+TIDAL("Tidal"), DEEZER("Deezer");
 companion object {
-// 换源兜底链:在线音源只剩私人服务器与 Qobuz,顺序按音源优先级设置
-fun fallbackOrder(priority: SourcePriority): List<Source> = priority.order
+// 换源兜底链:私人服务器/Qobuz 按音源优先级设置排,其后 Tidal、Deezer
+fun fallbackOrder(priority: SourcePriority): List<Source> =
+(priority.order + TIDAL + DEEZER).distinct()
 }
+}
+
+/**
+ * 播放页格式信息:格式/采样率/位深/比特率/文件大小/声道,
+ * 能拿到多少显示多少(云端取流信息、本地探文件修正)。
+ * 0/空表示未知,不生成对应标签。
+ */
+data class AudioFormatInfo(
+val format: String = "",
+val sampleRateHz: Int = 0,
+val bitDepth: Int = 0,
+val bitrateKbps: Int = 0,
+val sizeBytes: Long = 0,
+val channels: Int = 0,
+) {
+/** 小标签列表,如 [FLAC, 24bit, 192kHz, 4608kbps, 98.5MB] */
+val tags: List<String> get() {
+val out = mutableListOf<String>()
+if (format.isNotBlank()) out += format
+if (bitDepth > 0) out += "${bitDepth}bit"
+if (sampleRateHz > 0) {
+val khz = sampleRateHz / 1000.0
+out += if (khz % 1.0 == 0.0) "%.0fkHz".format(khz)
+else "%.1fkHz".format(khz)
+}
+if (bitrateKbps > 0) out += "${bitrateKbps}kbps"
+if (channels > 0) out += when (channels) {
+1 -> "单声道"
+2 -> "立体声"
+else -> "${channels}声道"
+}
+if (sizeBytes > 0) {
+out += if (sizeBytes >= 1_048_576)
+"%.1fMB".format(sizeBytes / 1_048_576.0)
+else "%.0fKB".format(sizeBytes / 1024.0)
+}
+return out
+}
+
+/** 一行展示,如 "FLAC · 24bit · 192kHz";全未知为空串 */
+val displayLine: String get() = tags.joinToString(" · ")
+
+/** 用新信息补齐/覆盖旧信息(云端先有档位信息,缓存完探到真实文件再修正) */
+fun merged(other: AudioFormatInfo): AudioFormatInfo = AudioFormatInfo(
+format = other.format.ifBlank { format },
+sampleRateHz = if (other.sampleRateHz > 0) other.sampleRateHz else sampleRateHz,
+bitDepth = if (other.bitDepth > 0) other.bitDepth else bitDepth,
+bitrateKbps = if (other.bitrateKbps > 0) other.bitrateKbps else bitrateKbps,
+sizeBytes = if (other.sizeBytes > 0) other.sizeBytes else sizeBytes,
+channels = if (other.channels > 0) other.channels else channels,
+)
 }
 
 /** 音源优先级:私人服务器优先(默认)/ Qobuz 优先,搜索分区、榜单匹配、换源都跟随。 */
@@ -29,6 +82,11 @@ val vip: Boolean = false,
 // 发现榜单歌:true 时点播不直连榜单出处,先按歌名+歌手按音源优先级
 // 在私人服务器/Qobuz 里匹配,匹配不到/播不了再换另一家(同 iOS playChartTracks)
 val preferQobuz: Boolean = false,
+// 格式/采样率/位深/比特率/大小(播放页小标签)
+val formatInfo: AudioFormatInfo = AudioFormatInfo(),
+// 音源内歌手/专辑 id,进歌手页/专辑页免得再按名字解析一遍
+val artistId: String = "",
+val albumId: String = "",
 ) {
 // 显示层兜底:任何来源歌名/歌手/专辑空白都不显示空白(解析层已兜,这是第二层)
 val displayTitle: String get() = title.trim().ifEmpty {
